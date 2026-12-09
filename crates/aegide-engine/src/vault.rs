@@ -1,0 +1,91 @@
+//! Encrypted quarantine storage: AES-256-GCM, key sealed with machine DPAPI.
+//!
+//! Each item is `<dir>\<id>.bin` = nonce (12 bytes) | ciphertext + tag.
+
+use crate::win;
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+const NONCE: usize = 12;
+
+pub struct Vault {
+    dir: PathBuf,
+    cipher: Aes256Gcm,
+}
+
+fn random<const N: usize>() -> io::Result<[u8; N]> {
+    let mut b = [0u8; N];
+    getrandom::fill(&mut b).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(b)
+}
+
+fn invalid(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
+}
+
+impl Vault {
+    pub fn open(dir: PathBuf, key_file: &Path) -> io::Result<Self> {
+        let key = match fs::read(key_file) {
+            Ok(sealed) => {
+                let key = win::dpapi_unprotect(&sealed)?;
+                if key.len() != 32 {
+                    return Err(invalid("clé de quarantaine corrompue"));
+                }
+                key
+            }
+            // Never regenerate over an unreadable key: that would orphan every quarantined file.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let key = random::<32>()?.to_vec();
+                fs::File::create_new(key_file)?.write_all(&win::dpapi_protect(&key)?)?;
+                key
+            }
+            Err(e) => return Err(e),
+        };
+        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| invalid("clé AES invalide"))?;
+        Ok(Self { dir, cipher })
+    }
+
+    fn item_path(&self, id: &str) -> io::Result<PathBuf> {
+        // ids are generated hex; anything else could escape the quarantine directory.
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid("identifiant de quarantaine invalide"));
+        }
+        Ok(self.dir.join(format!("{id}.bin")))
+    }
+
+    /// Encrypts `data` into the vault and returns the new item id.
+    pub fn store(&self, data: &[u8]) -> io::Result<String> {
+        let id = crate::sigdb::to_hex(&random::<16>()?);
+        let nonce = random::<NONCE>()?;
+        let sealed = self
+            .cipher
+            .encrypt(&Nonce::from(nonce), data)
+            .map_err(|_| io::Error::other("chiffrement impossible"))?;
+        let mut f = fs::File::create_new(self.item_path(&id)?)?;
+        f.write_all(&nonce)?;
+        f.write_all(&sealed)?;
+        f.sync_all()?;
+        Ok(id)
+    }
+
+    pub fn load(&self, id: &str) -> io::Result<Vec<u8>> {
+        let raw = fs::read(self.item_path(id)?)?;
+        if raw.len() < NONCE {
+            return Err(invalid("élément de quarantaine tronqué"));
+        }
+        let nonce: [u8; NONCE] = raw[..NONCE].try_into().unwrap();
+        self.cipher
+            .decrypt(&Nonce::from(nonce), &raw[NONCE..])
+            .map_err(|_| invalid("élément de quarantaine altéré ou clé différente"))
+    }
+
+    pub fn remove(&self, id: &str) -> io::Result<()> {
+        match fs::remove_file(self.item_path(id)?) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
+}

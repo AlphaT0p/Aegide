@@ -68,23 +68,18 @@ impl Controller {
             }),
             emergency_off: self.emergency_off,
             version: env!("CARGO_PKG_VERSION").into(),
+            signatures: 0, // filled in by the dispatcher, which owns the engine
         }
     }
 
-    /// Applies a client's request. `client_is_admin` = the caller holds an elevated admin token.
-    pub fn set(&self, target: Target, client_is_admin: bool) -> Result<Status, RpcError> {
+    /// Applies a client's request. Admin rights are checked by the dispatcher (Call::requires_admin).
+    pub fn set(&self, target: Target) -> Result<Status, RpcError> {
         let fail = |code, message: &str| Err(RpcError { code, message: message.into() });
         if self.emergency_off {
             return fail(
                 ErrorCode::EmergencyOff,
                 "Coupure d'urgence active (HKLM\\SOFTWARE\\Aegide\\EmergencyDisable). \
                  Supprimez la valeur puis redémarrez le service.",
-            );
-        }
-        if target.lowers_protection() && !client_is_admin {
-            return fail(
-                ErrorCode::AdminRequired,
-                "Mettre en pause ou désactiver la protection nécessite les droits administrateur.",
             );
         }
         match target {
@@ -135,23 +130,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lowering_needs_admin_raising_does_not() {
+    fn disable_and_reactivate() {
         let c = Controller::new(false);
-        let e = c.set(Target::Disabled, false).unwrap_err();
-        assert_eq!(e.code, ErrorCode::AdminRequired);
-        assert_eq!(c.status().state, State::Active);
-
-        assert_eq!(c.set(Target::Disabled, true).unwrap().state, State::Disabled);
-        assert_eq!(c.set(Target::Active, false).unwrap().state, State::Active);
+        assert_eq!(c.set(Target::Disabled).unwrap().state, State::Disabled);
+        assert_eq!(c.set(Target::Active).unwrap().state, State::Active);
     }
 
     #[test]
     fn pause_reports_remaining_and_validates() {
         let c = Controller::new(false);
-        let s = c.set(Target::Paused { minutes: 15 }, true).unwrap();
+        let s = c.set(Target::Paused { minutes: 15 }).unwrap();
         assert_eq!(s.state, State::Paused);
         assert_eq!(s.pause_remaining_secs, Some(900));
-        let e = c.set(Target::Paused { minutes: 0 }, true).unwrap_err();
+        let e = c.set(Target::Paused { minutes: 0 }).unwrap_err();
         assert_eq!(e.code, ErrorCode::InvalidParams);
     }
 
@@ -170,6 +161,6 @@ mod tests {
         let c = Controller::new(true);
         assert_eq!(c.status().state, State::Disabled);
         assert!(c.status().emergency_off);
-        assert_eq!(c.set(Target::Active, true).unwrap_err().code, ErrorCode::EmergencyOff);
+        assert_eq!(c.set(Target::Active).unwrap_err().code, ErrorCode::EmergencyOff);
     }
 }

@@ -2,8 +2,9 @@
 //!
 //! Transport: the named pipe `\\.\pipe\aegide`, one JSON object per line.
 //! Request : `{"id":1,"method":"set_state","params":{"state":"paused","minutes":15}}`
-//! Response: `{"id":1,"result":{...Status}}` or `{"id":1,"error":{"code":"admin_required","message":"..."}}`
+//! Response: `{"id":1,"result":<any JSON>}` or `{"id":1,"error":{"code":"admin_required","message":"..."}}`
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -22,8 +23,10 @@ pub const PIPE_NAME: &str = r"\\.\pipe\aegide";
 /// user process cannot open a rogue server instance of our pipe.
 pub const CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA;
 
-/// Longest request or response line accepted, in bytes.
-pub const MAX_LINE: u64 = 64 * 1024;
+/// Longest request line the service accepts, in bytes.
+pub const MAX_REQUEST: u64 = 64 * 1024;
+/// Longest response line a client accepts (log exports can be large), in bytes.
+pub const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
 
 /// Pause length bounds, in minutes.
 pub const PAUSE_MINUTES: std::ops::RangeInclusive<u32> = 1..=1440;
@@ -36,7 +39,7 @@ pub enum State {
     Disabled,
 }
 
-/// The state a client asks for.
+/// The protection state a client asks for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Target {
@@ -53,10 +56,54 @@ impl Target {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScanKind {
+    Quick,
+    Full,
+    Custom { path: String },
+}
+
+impl ScanKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ScanKind::Quick => "rapide",
+            ScanKind::Full => "complet",
+            ScanKind::Custom { .. } => "personnalisé",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    Csv,
+    Json,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum Call {
     GetStatus,
     SetState(Target),
+    StartScan(ScanKind),
+    CancelScan,
+    GetScanStatus,
+    ListQuarantine,
+    RestoreQuarantine { id: String },
+    DeleteQuarantine { id: String },
+    GetLogs { limit: u32 },
+    ExportLogs { format: ExportFormat },
+}
+
+impl Call {
+    /// Calls that lower protection or touch quarantined files need an elevated admin.
+    pub fn requires_admin(&self) -> bool {
+        match self {
+            Call::SetState(t) => t.lowers_protection(),
+            Call::RestoreQuarantine { .. } | Call::DeleteQuarantine { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +121,66 @@ pub struct Status {
     /// Emergency registry kill switch was set at service start.
     pub emergency_off: bool,
     pub version: String,
+    /// Number of hashes in the loaded signature database.
+    pub signatures: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanOutcome {
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Threat {
+    pub path: String,
+    pub name: String,
+    pub sha256: String,
+    /// Set when the file was moved to quarantine.
+    pub quarantine_id: Option<String>,
+    /// Set when quarantine failed (file locked, access denied...).
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ScanStatus {
+    pub running: bool,
+    pub kind: Option<ScanKind>,
+    pub outcome: Option<ScanOutcome>,
+    /// 0.0 to 1.0.
+    pub progress: f64,
+    /// Files checked, cache hits included.
+    pub files_scanned: u64,
+    pub files_from_cache: u64,
+    /// Unreadable (locked, denied) or too large.
+    pub files_skipped: u64,
+    pub current_file: Option<String>,
+    pub threats: Vec<Threat>,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineItem {
+    pub id: String,
+    pub original_path: String,
+    pub sha256: String,
+    pub threat: String,
+    pub size: u64,
+    pub quarantined_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub id: i64,
+    /// Unix seconds, UTC.
+    pub ts: i64,
+    pub kind: String,
+    pub message: String,
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +190,10 @@ pub enum ErrorCode {
     InvalidParams,
     AdminRequired,
     EmergencyOff,
+    ProtectionDisabled,
+    ScanRunning,
+    NotFound,
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,14 +202,14 @@ pub struct RpcError {
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    Result(Status),
+    Result(serde_json::Value),
     Error(RpcError),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Response {
     pub id: u64,
     #[serde(flatten)]
@@ -149,21 +260,21 @@ fn open_pipe() -> Result<File, ClientError> {
     Err(ClientError::Io(io::Error::new(io::ErrorKind::TimedOut, "pipe occupé")))
 }
 
-/// Sends one call to the service and returns the resulting status.
-pub fn call(call: Call) -> Result<Status, ClientError> {
+/// Sends one call to the service and decodes its result as `T`.
+pub fn call<T: DeserializeOwned>(call: Call) -> Result<T, ClientError> {
     let mut pipe = open_pipe()?;
     let mut line = serde_json::to_string(&Request { id: 1, call }).expect("request serializes");
     line.push('\n');
     pipe.write_all(line.as_bytes()).map_err(ClientError::Io)?;
 
     let mut reply = String::new();
-    BufReader::new(pipe.take(MAX_LINE))
+    BufReader::new(pipe.take(MAX_RESPONSE))
         .read_line(&mut reply)
         .map_err(ClientError::Io)?;
     let resp: Response =
         serde_json::from_str(&reply).map_err(|e| ClientError::Protocol(e.to_string()))?;
     match resp.outcome {
-        Outcome::Result(s) => Ok(s),
+        Outcome::Result(v) => serde_json::from_value(v).map_err(|e| ClientError::Protocol(e.to_string())),
         Outcome::Error(e) => Err(ClientError::Rpc(e)),
     }
 }
@@ -173,30 +284,41 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn roundtrip(call: Call, wire: serde_json::Value) {
+        let r = Request { id: 7, call };
+        let mut expected = wire;
+        expected["id"] = json!(7);
+        assert_eq!(serde_json::to_value(&r).unwrap(), expected);
+        assert_eq!(serde_json::from_value::<Request>(expected).unwrap(), r);
+    }
+
     #[test]
     fn request_wire_format() {
-        let r = Request { id: 7, call: Call::SetState(Target::Paused { minutes: 15 }) };
-        let v = serde_json::to_value(&r).unwrap();
-        assert_eq!(v, json!({"id":7,"method":"set_state","params":{"state":"paused","minutes":15}}));
-        assert_eq!(serde_json::from_value::<Request>(v).unwrap(), r);
-
-        let g: Request = serde_json::from_str(r#"{"id":1,"method":"get_status"}"#).unwrap();
-        assert_eq!(g.call, Call::GetStatus);
+        roundtrip(
+            Call::SetState(Target::Paused { minutes: 15 }),
+            json!({"method":"set_state","params":{"state":"paused","minutes":15}}),
+        );
+        roundtrip(Call::GetStatus, json!({"method":"get_status"}));
+        roundtrip(Call::StartScan(ScanKind::Quick), json!({"method":"start_scan","params":{"kind":"quick"}}));
+        roundtrip(
+            Call::StartScan(ScanKind::Custom { path: r"C:\x".into() }),
+            json!({"method":"start_scan","params":{"kind":"custom","path":"C:\\x"}}),
+        );
+        roundtrip(
+            Call::RestoreQuarantine { id: "ab12".into() },
+            json!({"method":"restore_quarantine","params":{"id":"ab12"}}),
+        );
+        roundtrip(
+            Call::ExportLogs { format: ExportFormat::Csv },
+            json!({"method":"export_logs","params":{"format":"csv"}}),
+        );
     }
 
     #[test]
     fn response_wire_format() {
-        let ok = Response {
-            id: 1,
-            outcome: Outcome::Result(Status {
-                state: State::Active,
-                pause_remaining_secs: None,
-                emergency_off: false,
-                version: "0.1.0".into(),
-            }),
-        };
+        let ok = Response { id: 1, outcome: Outcome::Result(json!({"state":"active"})) };
         let v = serde_json::to_value(&ok).unwrap();
-        assert_eq!(v["result"]["state"], "active");
+        assert_eq!(v, json!({"id":1,"result":{"state":"active"}}));
         assert_eq!(serde_json::from_value::<Response>(v).unwrap(), ok);
 
         let err = Response {
@@ -209,9 +331,14 @@ mod tests {
     }
 
     #[test]
-    fn only_active_raises_protection() {
-        assert!(!Target::Active.lowers_protection());
-        assert!(Target::Paused { minutes: 15 }.lowers_protection());
-        assert!(Target::Disabled.lowers_protection());
+    fn admin_only_for_lowering_and_quarantine_changes() {
+        assert!(!Call::SetState(Target::Active).requires_admin());
+        assert!(Call::SetState(Target::Paused { minutes: 15 }).requires_admin());
+        assert!(Call::SetState(Target::Disabled).requires_admin());
+        assert!(Call::RestoreQuarantine { id: "a".into() }.requires_admin());
+        assert!(Call::DeleteQuarantine { id: "a".into() }.requires_admin());
+        assert!(!Call::StartScan(ScanKind::Full).requires_admin());
+        assert!(!Call::ListQuarantine.requires_admin());
+        assert!(!Call::ExportLogs { format: ExportFormat::Json }.requires_admin());
     }
 }

@@ -1,3 +1,10 @@
 target/
 node_modules/
 dist/
+
+# Sidecar copied by apps/ui/scripts/prepare-sidecar.mjs
+apps/ui/src-tauri/binaries/
+
+# Updater signing keys: never commit (keep them in %USERPROFILE%\.tauri)
+*.key
+*.key.pub

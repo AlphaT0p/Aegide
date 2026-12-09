@@ -1,7 +1,7 @@
-//! Runs `aegide-service --set-state ...` through UAC when protection must be lowered.
+//! Replays an admin-only call as `aegide-service --<command> ...` through UAC.
 
 use crate::UiError;
-use aegide_ipc::Target;
+use aegide_ipc::{Call, Target};
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -16,14 +16,26 @@ fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
 
-pub fn set_state(target: &Target) -> Result<(), UiError> {
-    let arg = match target {
-        Target::Active => "active".to_string(),
-        Target::Disabled => "disabled".to_string(),
-        Target::Paused { minutes } => format!("pause:{minutes}"),
+/// CLI arguments for the admin-only calls. Ids are checked to be hex: they end up on a command line.
+fn cli_args(call: &Call) -> Result<String, UiError> {
+    let hex_id = |id: &str| {
+        (!id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| id.to_string())
+            .ok_or_else(|| UiError::new("error", "identifiant invalide"))
     };
-    // shortcut: expects aegide-service.exe next to the UI exe (true in target/ and in the
-    // future install dir); switch to a Tauri sidecar when we build the installer (phase 5).
+    Ok(match call {
+        Call::SetState(Target::Active) => "--set-state active".into(),
+        Call::SetState(Target::Disabled) => "--set-state disabled".into(),
+        Call::SetState(Target::Paused { minutes }) => format!("--set-state pause:{minutes}"),
+        Call::RestoreQuarantine { id } => format!("--restore {}", hex_id(id)?),
+        Call::DeleteQuarantine { id } => format!("--delete {}", hex_id(id)?),
+        _ => return Err(UiError::new("error", "action sans élévation possible")),
+    })
+}
+
+pub fn run(call: &Call) -> Result<(), UiError> {
+    let args = cli_args(call)?;
+    // The installer puts aegide-service.exe (sidecar) next to the UI exe, as does cargo in target\.
     let exe = std::env::current_exe()
         .map_err(|e| UiError::new("error", e.to_string()))?
         .with_file_name("aegide-service.exe");
@@ -33,7 +45,7 @@ pub fn set_state(target: &Target) -> Result<(), UiError> {
 
     let verb = wide(OsStr::new("runas"));
     let file = wide(exe.as_os_str());
-    let params = wide(OsStr::new(&format!("--set-state {arg}")));
+    let params = wide(OsStr::new(&args));
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
     info.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -61,6 +73,20 @@ pub fn set_state(target: &Target) -> Result<(), UiError> {
     if code == 0 {
         Ok(())
     } else {
-        Err(UiError::new("error", format!("Le changement d'état a échoué (code {code}).")))
+        Err(UiError::new("error", format!("L'action administrateur a échoué (code {code}).")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_calls_map_to_cli() {
+        assert_eq!(cli_args(&Call::SetState(Target::Paused { minutes: 15 })).unwrap(), "--set-state pause:15");
+        assert_eq!(cli_args(&Call::RestoreQuarantine { id: "ab12".into() }).unwrap(), "--restore ab12");
+        assert_eq!(cli_args(&Call::DeleteQuarantine { id: "ff".into() }).unwrap(), "--delete ff");
+        assert!(cli_args(&Call::DeleteQuarantine { id: "ab & calc".into() }).is_err());
+        assert!(cli_args(&Call::GetStatus).is_err());
     }
 }

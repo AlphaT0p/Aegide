@@ -1,23 +1,28 @@
 //! Aegide protection service.
 //!
-//! aegide-service                  started by the Service Control Manager
-//! aegide-service --console        run in the foreground (development)
-//! aegide-service --install        install + start the Windows service (admin)
-//! aegide-service --uninstall      stop + remove the Windows service (admin)
-//! aegide-service --status         print the current state
-//! aegide-service --set-state X    X = active | disabled | pause:<minutes>
+//! aegide-service                     started by the Service Control Manager
+//! aegide-service --console           run in the foreground (development)
+//! aegide-service --install           install (or update) + start the Windows service (admin)
+//! aegide-service --stop              stop the Windows service and wait (admin)
+//! aegide-service --uninstall         stop + remove the Windows service (admin)
+//! Other commands talk to the running service: see USAGE.
 
 mod controller;
 mod pipe;
 
-use aegide_ipc::{Call, PIPE_NAME, State, Status, Target};
+use aegide_engine::Engine;
+use aegide_ipc::{
+    Call, ExportFormat, LogEntry, PIPE_NAME, QuarantineItem, ScanKind, ScanStatus, State, Status, Target,
+};
+use controller::Controller;
 use std::error::Error;
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use windows_service::service::{
-    ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
+    Service, ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
     ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
@@ -25,8 +30,16 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
 const SERVICE_NAME: &str = "Aegide";
+const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+const ERROR_SERVICE_EXISTS: i32 = 1073;
 
 type Res = Result<(), Box<dyn Error>>;
+
+/// Everything the pipe dispatcher needs.
+pub struct Core {
+    pub ctrl: Arc<Controller>,
+    pub engine: Arc<Engine>,
+}
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -34,24 +47,49 @@ pub fn wide(s: &str) -> Vec<u16> {
 
 const USAGE: &str = "\
 Usage : aegide-service <commande>
-  --console              lance le moteur au premier plan (Ctrl+C pour quitter)
-  --install              installe et démarre le service Windows (administrateur)
-  --uninstall            arrête et supprime le service Windows (administrateur)
-  --status               affiche l'état de la protection
-  --set-state <état>     active | disabled | pause:<minutes>
-                         (pause et disabled : terminal administrateur requis)";
+  Service
+    --console                 lance le moteur au premier plan (Ctrl+C pour quitter)
+    --install                 installe/met à jour et démarre le service (administrateur)
+    --stop                    arrête le service (administrateur)
+    --uninstall               arrête et supprime le service (administrateur)
+  Protection
+    --status                  état de la protection
+    --set-state <état>        active | disabled | pause:<minutes>  (pause/disabled : admin)
+  Scan
+    --scan <quick|full|chemin>  lance un scan et affiche la progression
+    --cancel-scan             annule le scan en cours
+  Quarantaine
+    --quarantine              liste les fichiers isolés
+    --restore <id>            restaure un fichier (administrateur)
+    --delete <id>             supprime définitivement un fichier (administrateur)
+  Journaux
+    --logs [n]                affiche les n derniers événements (50 par défaut)
+    --export <csv|json>       exporte le journal sur la sortie standard
+  Signatures
+    --compile-signatures <entrée.txt> <sortie.bin>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match args.as_slice() {
         [] => run_dispatcher(),
         ["--console"] => run_console(),
         ["--install"] => install(),
+        ["--stop"] => stop(),
         ["--uninstall"] => uninstall(),
-        ["--status"] => aegide_ipc::call(Call::GetStatus).map(|s| print_status(&s)).map_err(Into::into),
-        ["--set-state", target] => parse_target(target)
-            .and_then(|t| aegide_ipc::call(Call::SetState(t)).map_err(Into::into))
-            .map(|s| print_status(&s)),
+        ["--status"] => rpc::<Status>(Call::GetStatus).map(|s| print_status(&s)),
+        ["--set-state", t] => parse_target(t).and_then(|t| rpc::<Status>(Call::SetState(t))).map(|s| print_status(&s)),
+        ["--scan", what] => scan(what),
+        ["--cancel-scan"] => rpc::<ScanStatus>(Call::CancelScan).map(|_| println!("Annulation demandée.")),
+        ["--quarantine"] => rpc::<Vec<QuarantineItem>>(Call::ListQuarantine).map(|v| print_quarantine(&v)),
+        ["--restore", id] => rpc::<QuarantineItem>(Call::RestoreQuarantine { id: id.to_string() })
+            .map(|i| println!("Restauré : {}", i.original_path)),
+        ["--delete", id] => rpc::<QuarantineItem>(Call::DeleteQuarantine { id: id.to_string() })
+            .map(|i| println!("Supprimé définitivement : {} ({})", i.original_path, i.threat)),
+        ["--logs"] => logs(50),
+        ["--logs", n] => n.parse().map_err(|_| "nombre invalide".into()).and_then(logs),
+        ["--export", f] => export(f),
+        ["--compile-signatures", input, output] => compile_signatures(input, output),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -66,6 +104,10 @@ fn main() -> ExitCode {
     }
 }
 
+fn rpc<T: serde::de::DeserializeOwned>(call: Call) -> Result<T, Box<dyn Error>> {
+    Ok(aegide_ipc::call(call)?)
+}
+
 fn parse_target(s: &str) -> Result<Target, Box<dyn Error>> {
     match s {
         "active" => Ok(Target::Active),
@@ -75,6 +117,14 @@ fn parse_target(s: &str) -> Result<Target, Box<dyn Error>> {
             _ => Err(format!("état inconnu « {s} » (active | disabled | pause:<minutes>)").into()),
         },
     }
+}
+
+fn parse_scan(s: &str) -> Result<ScanKind, Box<dyn Error>> {
+    Ok(match s {
+        "quick" => ScanKind::Quick,
+        "full" => ScanKind::Full,
+        path => ScanKind::Custom { path: std::path::absolute(path)?.to_string_lossy().into_owned() },
+    })
 }
 
 fn print_status(s: &Status) {
@@ -88,20 +138,94 @@ fn print_status(s: &Status) {
     if s.emergency_off {
         println!("Coupure d'urgence : OUI (registre HKLM\\{}\\{})", controller::EMERGENCY_KEY, controller::EMERGENCY_VALUE);
     }
+    println!("Signatures : {}", s.signatures);
     println!("Version : {}", s.version);
 }
 
-/// Starts the engine: state controller + pipe server (both on background threads).
-fn start_core() -> std::io::Result<()> {
+fn scan(what: &str) -> Res {
+    rpc::<ScanStatus>(Call::StartScan(parse_scan(what)?))?;
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let s: ScanStatus = rpc(Call::GetScanStatus)?;
+        eprint!("\r{:5.1} %  {} fichiers  {} menace(s)   ", s.progress * 100.0, s.files_scanned, s.threats.len());
+        if !s.running {
+            eprintln!();
+            println!(
+                "Résultat : {:?} — {} fichiers ({} en cache, {} ignorés)",
+                s.outcome, s.files_scanned, s.files_from_cache, s.files_skipped
+            );
+            for t in &s.threats {
+                match (&t.quarantine_id, &t.error) {
+                    (Some(id), _) => println!("  MENACE {} : {} -> quarantaine {id}", t.name, t.path),
+                    (None, err) => println!("  MENACE {} : {} -> NON isolée ({})", t.name, t.path, err.as_deref().unwrap_or("?")),
+                }
+            }
+            return Ok(());
+        }
+    }
+}
+
+fn print_quarantine(items: &[QuarantineItem]) {
+    if items.is_empty() {
+        println!("Quarantaine vide.");
+    }
+    for i in items {
+        println!("{}  {}  {} octets  {}", i.id, i.threat, i.size, i.original_path);
+    }
+}
+
+fn logs(n: u32) -> Res {
+    let entries: Vec<LogEntry> = rpc(Call::GetLogs { limit: n })?;
+    for e in entries.iter().rev() {
+        println!("#{} [{}] {} {}", e.id, e.kind, e.message, e.path.as_deref().unwrap_or(""));
+    }
+    Ok(())
+}
+
+fn export(format: &str) -> Res {
+    let format = match format {
+        "csv" => ExportFormat::Csv,
+        "json" => ExportFormat::Json,
+        _ => return Err("format inconnu (csv | json)".into()),
+    };
+    print!("{}", rpc::<String>(Call::ExportLogs { format })?);
+    Ok(())
+}
+
+fn compile_signatures(input: &str, output: &str) -> Res {
+    let image = aegide_engine::sigdb::compile(&std::fs::read_to_string(input)?)?;
+    std::fs::write(output, &image)?;
+    println!("{output} écrit ({} octets).", image.len());
+    Ok(())
+}
+
+/// Service: %ProgramData%\Aegide (locked to SYSTEM + Administrators).
+/// Console: <exe dir>\aegide-data, so development never touches the real data.
+fn data_dir(service: bool) -> Result<PathBuf, Box<dyn Error>> {
+    Ok(if service {
+        PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into())).join("Aegide")
+    } else {
+        std::env::current_exe()?.with_file_name("aegide-data")
+    })
+}
+
+/// Starts the engine, the state controller and the pipe server (background threads).
+fn start_core(service: bool) -> Res {
     let emergency = controller::emergency_off_from_registry();
     if emergency {
         eprintln!("[aegide] coupure d'urgence détectée dans le registre : protection désactivée");
     }
-    pipe::serve(controller::Controller::new(emergency))
+    let dir = data_dir(service)?;
+    let engine = Engine::open(&dir, service).map_err(|e| format!("moteur ({}) : {e}", dir.display()))?;
+    engine.log("service_started", &format!("Moteur démarré, {} signatures", engine.signature_count()), None);
+    let core = Arc::new(Core { ctrl: Controller::new(emergency), engine });
+    pipe::serve(core).map_err(|e| format!("impossible d'ouvrir {PIPE_NAME} ({e}). Le service tourne-t-il déjà ?"))?;
+    eprintln!("[aegide] données : {}", dir.display());
+    Ok(())
 }
 
 fn run_console() -> Res {
-    start_core().map_err(|e| format!("impossible d'ouvrir {PIPE_NAME} ({e}). Le service tourne-t-il déjà ?"))?;
+    start_core(false)?;
     eprintln!("[aegide] mode console, écoute sur {PIPE_NAME}. Ctrl+C pour quitter.");
     loop {
         std::thread::park();
@@ -110,8 +234,7 @@ fn run_console() -> Res {
 
 fn run_dispatcher() -> Res {
     // Fails with error 1063 when launched by hand instead of by the SCM.
-    service_dispatcher::start(SERVICE_NAME, ffi_service_main)
-        .map_err(|e| format!("{e}\n\n{USAGE}").into())
+    service_dispatcher::start(SERVICE_NAME, ffi_service_main).map_err(|e| format!("{e}\n\n{USAGE}").into())
 }
 
 define_windows_service!(ffi_service_main, service_main);
@@ -142,9 +265,8 @@ fn run_service() -> windows_service::Result<()> {
         process_id: None,
     };
 
-    if let Err(e) = start_core() {
-        let code = e.raw_os_error().unwrap_or(1) as u32;
-        return handle.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty(), code));
+    if start_core(true).is_err() {
+        return handle.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty(), 1));
     }
     handle.set_service_status(status(
         ServiceState::Running,
@@ -155,6 +277,14 @@ fn run_service() -> windows_service::Result<()> {
     handle.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty(), 0))
 }
 
+fn os_code(e: &windows_service::Error) -> Option<i32> {
+    match e {
+        windows_service::Error::Winapi(io) => io.raw_os_error(),
+        _ => None,
+    }
+}
+
+/// Install, or update the binary path of an existing service (installer upgrades), then start.
 fn install() -> Res {
     let manager = ServiceManager::local_computer(
         None::<&str>,
@@ -172,32 +302,63 @@ fn install() -> Res {
         account_name: None, // LocalSystem
         account_password: None,
     };
-    let service = manager.create_service(&info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)?;
+    let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::QUERY_STATUS;
+    let service = match manager.create_service(&info, access) {
+        Ok(s) => s,
+        Err(e) if os_code(&e) == Some(ERROR_SERVICE_EXISTS) => {
+            let s = manager.open_service(SERVICE_NAME, access)?;
+            s.change_config(&info)?;
+            s
+        }
+        Err(e) => return Err(e.into()),
+    };
     service.set_description("Moteur de protection Aegide. Peut être arrêté à tout moment (sc stop Aegide).")?;
-    service.start::<&str>(&[])?;
+    if service.query_status()?.current_state != ServiceState::Running {
+        service.start::<&str>(&[])?;
+    }
     println!("Service « {SERVICE_NAME} » installé et démarré.");
     Ok(())
 }
 
-fn uninstall() -> Res {
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-    let service = manager.open_service(
-        SERVICE_NAME,
-        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
-    )?;
-    // Marked for deletion now, removed by the SCM once stopped.
-    service.delete()?;
+fn wait_stopped(service: &Service) -> Res {
     if service.query_status()?.current_state != ServiceState::Stopped {
         service.stop()?;
     }
     for _ in 0..100 {
         if service.query_status()?.current_state == ServiceState::Stopped {
-            println!("Service « {SERVICE_NAME} » arrêté et supprimé.");
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Err("le service ne s'est pas arrêté dans les 10 s ; il sera supprimé à son arrêt".into())
+    Err("le service ne s'est pas arrêté dans les 10 s".into())
+}
+
+fn open_existing(access: ServiceAccess) -> Result<Option<Service>, Box<dyn Error>> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    match manager.open_service(SERVICE_NAME, access) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if os_code(&e) == Some(ERROR_SERVICE_DOES_NOT_EXIST) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn stop() -> Res {
+    match open_existing(ServiceAccess::QUERY_STATUS | ServiceAccess::STOP)? {
+        Some(s) => wait_stopped(&s).map(|()| println!("Service « {SERVICE_NAME} » arrêté.")),
+        None => Ok(println!("Service « {SERVICE_NAME} » non installé.")),
+    }
+}
+
+fn uninstall() -> Res {
+    let Some(service) = open_existing(ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE)? else {
+        println!("Service « {SERVICE_NAME} » non installé.");
+        return Ok(());
+    };
+    // Marked for deletion now, removed by the SCM once stopped.
+    service.delete()?;
+    wait_stopped(&service)?;
+    println!("Service « {SERVICE_NAME} » arrêté et supprimé.");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -211,5 +372,13 @@ mod tests {
         assert_eq!(parse_target("pause:15").unwrap(), Target::Paused { minutes: 15 });
         assert!(parse_target("pause:abc").is_err());
         assert!(parse_target("off").is_err());
+    }
+
+    #[test]
+    fn cli_scan_kinds() {
+        assert_eq!(parse_scan("quick").unwrap(), ScanKind::Quick);
+        assert_eq!(parse_scan("full").unwrap(), ScanKind::Full);
+        let ScanKind::Custom { path } = parse_scan("some\\dir").unwrap() else { panic!() };
+        assert!(std::path::Path::new(&path).is_absolute());
     }
 }

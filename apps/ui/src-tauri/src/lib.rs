@@ -1,7 +1,9 @@
 mod elevate;
 
-use aegide_ipc::{Call, ClientError, ErrorCode, Status, Target};
+use aegide_ipc::{Call, ClientError, ErrorCode, ExportFormat};
 use serde::Serialize;
+use serde_json::Value;
+use std::path::PathBuf;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
@@ -23,9 +25,14 @@ impl From<ClientError> for UiError {
     fn from(e: ClientError) -> Self {
         let code = match &e {
             ClientError::ServiceUnavailable => "offline",
-            ClientError::Rpc(r) if r.code == ErrorCode::AdminRequired => "admin_required",
-            ClientError::Rpc(r) if r.code == ErrorCode::EmergencyOff => "emergency_off",
-            ClientError::Rpc(_) => "rejected",
+            ClientError::Rpc(r) => match r.code {
+                ErrorCode::AdminRequired => "admin_required",
+                ErrorCode::EmergencyOff => "emergency_off",
+                ErrorCode::ScanRunning => "scan_running",
+                ErrorCode::ProtectionDisabled => "protection_disabled",
+                ErrorCode::NotFound => "not_found",
+                _ => "rejected",
+            },
             _ => "error",
         };
         Self::new(code, e.to_string())
@@ -41,20 +48,28 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| UiError::new("error", e.to_string()))?
 }
 
+/// Forwards any protocol call to the service. The service checks rights itself; when it
+/// answers "admin required", the same action is replayed through UAC and `null` returned
+/// (the dashboard then re-reads the state it needs).
 #[tauri::command]
-async fn get_status() -> Result<Status, UiError> {
-    blocking(|| Ok(aegide_ipc::call(Call::GetStatus)?)).await
-}
-
-#[tauri::command]
-async fn set_state(target: Target) -> Result<Status, UiError> {
-    blocking(move || match aegide_ipc::call(Call::SetState(target.clone())) {
-        // Lowering protection needs admin: ask UAC to run the CLI elevated, then re-read.
+async fn rpc(call: Call) -> Result<Value, UiError> {
+    blocking(move || match aegide_ipc::call::<Value>(call.clone()) {
         Err(ClientError::Rpc(e)) if e.code == ErrorCode::AdminRequired => {
-            elevate::set_state(&target)?;
-            Ok(aegide_ipc::call(Call::GetStatus)?)
+            elevate::run(&call)?;
+            Ok(Value::Null)
         }
         other => Ok(other?),
+    })
+    .await
+}
+
+/// Fetches the log export from the service and writes it where the user chose,
+/// with the user's own rights (the SYSTEM service never writes user-chosen paths).
+#[tauri::command]
+async fn export_logs(format: ExportFormat, path: PathBuf) -> Result<(), UiError> {
+    blocking(move || {
+        let text: String = aegide_ipc::call(Call::ExportLogs { format })?;
+        std::fs::write(&path, text).map_err(|e| UiError::new("error", format!("écriture impossible : {e}")))
     })
     .await
 }
@@ -69,9 +84,8 @@ fn open_main(app: &AppHandle) {
     }
     let built = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
         .title("Aegide")
-        .inner_size(440.0, 640.0)
-        .resizable(false)
-        .maximizable(false)
+        .inner_size(960.0, 640.0)
+        .min_inner_size(820.0, 560.0)
         .theme(Some(tauri::Theme::Dark))
         .background_color(tauri::window::Color(7, 9, 13, 255))
         .build();
@@ -83,8 +97,11 @@ fn open_main(app: &AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![get_status, set_state])
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .invoke_handler(tauri::generate_handler![rpc, export_logs])
         .setup(|app| {
+            app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
             let open = MenuItem::with_id(app, "open", "Ouvrir Aegide", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quitter l'interface", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;

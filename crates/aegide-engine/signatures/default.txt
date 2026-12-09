@@ -1,0 +1,13 @@
+# Aegide default signature set: <sha256> <threat name>
+# Compiled into signatures.bin on first start (aegide-service --compile-signatures to rebuild).
+
+# EICAR standard antivirus test file (68 bytes), raw / LF / CRLF endings
+275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f EICAR-Test-File
+131f95c51cc819465fa1797f6ccacf9d494aaaff46fa3eac73ae63ffbdfd8267 EICAR-Test-File
+8b3f191819931d1f2cef7289239b5f77c00b079847b9c2636e56854d1e5eff71 EICAR-Test-File
+
+# Aegide harmless test file, ignored by other antiviruses:
+# "AEGIDE-TEST-FILE-7c1d: harmless test file for the Aegide antivirus" raw / LF / CRLF
+719cab0075ecd058c03997f8aa6a49d4b3c169badeb0b29d73453195193aad21 Aegide-Test-File
+51c92ec4753083bbfeeee74ab6b6719dd0bf98fd799a40e466945e49e4d95d49 Aegide-Test-File
+151210807ae0a88b8e945085cafc69210f2356f2d4b1a27b2c242e7bf1ac9a20 Aegide-Test-File

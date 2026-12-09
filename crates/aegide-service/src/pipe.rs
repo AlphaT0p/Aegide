@@ -1,10 +1,13 @@
 //! Named pipe server: ACL, one thread per client, per-request authorization.
 
-use crate::controller::Controller;
-use crate::wide;
+use crate::{Core, wide};
+use aegide_engine::EngineError;
 use aegide_ipc::{
-    CLIENT_ACCESS, Call, ErrorCode, MAX_LINE, Outcome, PIPE_NAME, Request, Response, RpcError,
+    CLIENT_ACCESS, Call, ErrorCode, MAX_REQUEST, Outcome, PIPE_NAME, Request, Response, RpcError,
+    State, Status, Target,
 };
+use serde::Serialize;
+use serde_json::Value;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -36,7 +39,7 @@ fn sddl() -> String {
 
 /// Creates the pipe and serves it on a background thread.
 /// Fails right away if another process already owns the pipe name.
-pub fn serve(ctrl: Arc<Controller>) -> io::Result<()> {
+pub fn serve(core: Arc<Core>) -> io::Result<()> {
     let mut sd: *mut c_void = std::ptr::null_mut();
     let ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -73,11 +76,11 @@ pub fn serve(ctrl: Arc<Controller>) -> io::Result<()> {
                 unsafe { CloseHandle(h) };
                 continue;
             }
-            let ctrl = ctrl.clone();
+            let core = core.clone();
             let raw = h as usize;
             std::thread::spawn(move || {
                 // File takes ownership and closes the handle on drop.
-                handle_client(unsafe { File::from_raw_handle(raw as HANDLE) }, &ctrl)
+                handle_client(unsafe { File::from_raw_handle(raw as HANDLE) }, &core)
             });
         }
     })?;
@@ -107,19 +110,19 @@ fn create_instance(sd: usize, first: bool) -> io::Result<HANDLE> {
     if h == INVALID_HANDLE_VALUE { Err(io::Error::last_os_error()) } else { Ok(h) }
 }
 
-fn handle_client(pipe: File, ctrl: &Controller) {
+fn handle_client(pipe: File, core: &Core) {
     let mut reader = BufReader::new(&pipe);
     loop {
         let mut line = String::new();
-        match (&mut reader).take(MAX_LINE).read_line(&mut line) {
+        match (&mut reader).take(MAX_REQUEST).read_line(&mut line) {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
-        let too_long = line.len() as u64 >= MAX_LINE && !line.ends_with('\n');
+        let too_long = line.len() as u64 >= MAX_REQUEST && !line.ends_with('\n');
         let resp = if too_long {
             error_response(0, ErrorCode::BadRequest, "requête trop longue".into())
         } else {
-            dispatch(&line, &pipe, ctrl)
+            dispatch(&line, &pipe, core)
         };
         let mut out = serde_json::to_string(&resp).expect("response serializes");
         out.push('\n');
@@ -129,22 +132,76 @@ fn handle_client(pipe: File, ctrl: &Controller) {
     }
 }
 
-fn dispatch(line: &str, pipe: &File, ctrl: &Controller) -> Response {
+fn dispatch(line: &str, pipe: &File, core: &Core) -> Response {
     let req: Request = match serde_json::from_str(line) {
         Ok(r) => r,
         Err(e) => return error_response(0, ErrorCode::BadRequest, format!("requête invalide : {e}")),
     };
-    let outcome = match req.call {
-        Call::GetStatus => Outcome::Result(ctrl.status()),
-        Call::SetState(target) => {
-            let admin = target.lowers_protection() && client_is_admin(pipe.as_raw_handle());
-            match ctrl.set(target, admin) {
-                Ok(s) => Outcome::Result(s),
-                Err(e) => Outcome::Error(e),
-            }
-        }
+    if req.call.requires_admin() && !client_is_admin(pipe.as_raw_handle()) {
+        let msg = "Cette action (baisser la protection, restaurer ou supprimer un fichier en quarantaine) \
+                   nécessite les droits administrateur.";
+        return error_response(req.id, ErrorCode::AdminRequired, msg.into());
+    }
+    let outcome = match handle(req.call, core) {
+        Ok(v) => Outcome::Result(v),
+        Err(e) => Outcome::Error(e),
     };
     Response { id: req.id, outcome }
+}
+
+fn handle(call: Call, core: &Core) -> Result<Value, RpcError> {
+    let Core { ctrl, engine } = core;
+    let status = |s: Status| Status { signatures: engine.signature_count(), ..s };
+    match call {
+        Call::GetStatus => json(status(ctrl.status())),
+        Call::SetState(target) => {
+            let s = ctrl.set(target.clone())?;
+            if target == Target::Disabled {
+                engine.cancel_scan();
+            }
+            let label = match &target {
+                Target::Active => "activée".to_string(),
+                Target::Paused { minutes } => format!("en pause ({minutes} min)"),
+                Target::Disabled => "désactivée".to_string(),
+            };
+            engine.log("state_changed", &format!("Protection {label}"), None);
+            json(status(s))
+        }
+        Call::StartScan(kind) => {
+            if ctrl.status().state == State::Disabled {
+                return Err(RpcError {
+                    code: ErrorCode::ProtectionDisabled,
+                    message: "La protection est désactivée : réactivez-la pour lancer un scan.".into(),
+                });
+            }
+            engine.start_scan(kind).map_err(engine_error)?;
+            json(engine.scan_status())
+        }
+        Call::CancelScan => {
+            engine.cancel_scan();
+            json(engine.scan_status())
+        }
+        Call::GetScanStatus => json(engine.scan_status()),
+        Call::ListQuarantine => json(engine.list_quarantine().map_err(engine_error)?),
+        Call::RestoreQuarantine { id } => json(engine.restore(&id).map_err(engine_error)?),
+        Call::DeleteQuarantine { id } => json(engine.delete_quarantined(&id).map_err(engine_error)?),
+        Call::GetLogs { limit } => json(engine.logs(limit).map_err(engine_error)?),
+        Call::ExportLogs { format } => json(engine.export_logs(format).map_err(engine_error)?),
+    }
+}
+
+fn json(v: impl Serialize) -> Result<Value, RpcError> {
+    serde_json::to_value(v).map_err(|e| RpcError { code: ErrorCode::Failed, message: e.to_string() })
+}
+
+fn engine_error(e: EngineError) -> RpcError {
+    let code = match e {
+        EngineError::Busy => ErrorCode::ScanRunning,
+        EngineError::NotFound(_) => ErrorCode::NotFound,
+        EngineError::Invalid(_) => ErrorCode::InvalidParams,
+        EngineError::Failed(_) => ErrorCode::Failed,
+    };
+    RpcError { code, message: e.to_string() }
 }
 
 fn error_response(id: u64, code: ErrorCode, message: String) -> Response {

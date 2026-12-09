@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "aegide",
-  "version": "0.1.0",
+  "productName": "Aegide",
+  "version": "0.2.0",
   "identifier": "fr.aegide.app",
   "build": {
     "frontendDist": "../dist",
@@ -17,7 +17,9 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis"],
+    "publisher": "AlphaT0p",
+    "shortDescription": "Antivirus léger pour joueurs et PME",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -25,8 +27,20 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "android": {
-      "debugApplicationIdSuffix": ".debug"
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "installerHooks": "./windows/hooks.nsh"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/AlphaT0p/Aegide/releases/latest/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEZENkEyMzdENjRGNjJGODYKUldTR0wvWmtmU05xL1JjTk00YkowTGtlOTMwdEJBRUJjZ0VtdG5ERXI5RTZFMkYyN0ZQM2toS1kK",
+      "windows": {
+        "installMode": "passive"
+      }
     }
   }
 }

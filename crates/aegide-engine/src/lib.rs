@@ -1,14 +1,543 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
+//! Aegide scan engine: signatures, verdict cache, encrypted quarantine, event log.
+
+pub mod scan;
+pub mod sigdb;
+mod store;
+mod vault;
+pub mod win;
+
+use aegide_ipc::{ExportFormat, LogEntry, QuarantineItem, ScanKind, ScanOutcome, ScanStatus, Threat};
+use rayon::iter::{ParallelBridge, ParallelIterator};
+use scan::{Entry, Walker};
+use sigdb::SigDb;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use store::{CacheRow, Store, now};
+use vault::Vault;
+
+/// Larger files are skipped: malware is rarely this big, and hashing game assets would
+/// only cost I/O. Also bounds the memory used to encrypt a quarantined file.
+pub const MAX_FILE_SIZE: u64 = 128 * 1024 * 1024;
+const CACHE_BATCH: usize = 512;
+const MAX_LOG_EXPORT: u32 = 100_000;
+
+#[derive(Debug)]
+pub enum EngineError {
+    Busy,
+    NotFound(String),
+    Invalid(String),
+    Failed(String),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EngineError::Busy => write!(f, "un scan est déjà en cours"),
+            EngineError::NotFound(m) | EngineError::Invalid(m) | EngineError::Failed(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<io::Error> for EngineError {
+    fn from(e: io::Error) -> Self {
+        EngineError::Failed(e.to_string())
+    }
+}
+
+impl From<rusqlite::Error> for EngineError {
+    fn from(e: rusqlite::Error) -> Self {
+        EngineError::Failed(format!("base de données : {e}"))
+    }
+}
+
+pub type Result<T> = std::result::Result<T, EngineError>;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Default)]
+struct ScanRun {
+    status: ScanStatus,
+    total_bytes: u64,
+    done_bytes: u64,
+}
+
+enum Verdict {
+    Clean,
+    Cached,
+    Skipped,
+    Threat(Threat),
+}
+
+pub struct Engine {
+    data_dir: PathBuf,
+    sigs: SigDb,
+    store: Store,
+    vault: Vault,
+    run: Mutex<ScanRun>,
+    cancel: AtomicBool,
+    pending_clean: Mutex<Vec<CacheRow>>,
+}
+
+impl Engine {
+    /// Opens (and creates on first start) the engine's data directory:
+    /// `signatures.bin`, `aegide.db`, `quarantine.key`, `quarantine\`.
+    /// `secure`: lock the directory to SYSTEM + Administrators (service mode).
+    pub fn open(data_dir: &Path, secure: bool) -> Result<Arc<Self>> {
+        if secure {
+            win::create_secure_dir(data_dir)?;
+        } else {
+            fs::create_dir_all(data_dir)?;
+        }
+        let qdir = data_dir.join("quarantine");
+        fs::create_dir_all(&qdir)?;
+        let sig_path = data_dir.join("signatures.bin");
+        if !sig_path.exists() {
+            fs::write(&sig_path, sigdb::compile(sigdb::DEFAULT_SOURCE).map_err(EngineError::Failed)?)?;
+        }
+        let engine = Arc::new(Self {
+            data_dir: data_dir.to_path_buf(),
+            sigs: SigDb::open(&sig_path)?,
+            store: Store::open(&data_dir.join("aegide.db"))?,
+            vault: Vault::open(qdir, &data_dir.join("quarantine.key"))?,
+            run: Mutex::new(ScanRun::default()),
+            cancel: AtomicBool::new(false),
+            pending_clean: Mutex::new(Vec::new()),
+        });
+        Ok(engine)
+    }
+
+    pub fn signature_count(&self) -> u64 {
+        self.sigs.len() as u64
+    }
+
+    pub fn log(&self, kind: &str, message: &str, path: Option<&str>) {
+        self.store.add_event(kind, message, path);
+    }
+
+    // ---------- scanning ----------
+
+    pub fn start_scan(self: &Arc<Self>, kind: ScanKind) -> Result<()> {
+        let roots = match &kind {
+            ScanKind::Quick => scan::quick_roots(),
+            ScanKind::Full => scan::full_roots(),
+            ScanKind::Custom { path } => {
+                let p = PathBuf::from(path);
+                if !p.is_absolute() || !p.exists() {
+                    return Err(EngineError::Invalid(format!("chemin introuvable : {path}")));
+                }
+                vec![p]
+            }
+        };
+        {
+            let mut run = lock(&self.run);
+            if run.status.running {
+                return Err(EngineError::Busy);
+            }
+            *run = ScanRun {
+                status: ScanStatus { running: true, kind: Some(kind.clone()), started_at: Some(now()), ..Default::default() },
+                ..Default::default()
+            };
+        }
+        self.cancel.store(false, Ordering::SeqCst);
+        let target = match &kind {
+            ScanKind::Custom { path } => Some(path.as_str()),
+            _ => None,
+        };
+        self.log("scan_started", &format!("Scan {} lancé", kind.label()), target);
+
+        let me = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("scan".into())
+            .spawn(move || me.run_scan(kind, roots));
+        if let Err(e) = spawned {
+            self.finish(ScanOutcome::Failed, Some(e.to_string()));
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    pub fn cancel_scan(&self) {
+        if lock(&self.run).status.running {
+            self.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn scan_status(&self) -> ScanStatus {
+        let run = lock(&self.run);
+        let mut s = run.status.clone();
+        if s.running {
+            s.progress = if run.total_bytes == 0 {
+                0.0
+            } else {
+                // Full-scan totals are an estimate (disk usage): never claim 100 % early.
+                (run.done_bytes as f64 / run.total_bytes as f64).min(0.99)
+            };
+        }
+        s
+    }
+
+    fn run_scan(&self, kind: ScanKind, roots: Vec<PathBuf>) {
+        win::enter_background_mode();
+        let exclude = self.data_dir.as_path();
+        let total = match kind {
+            ScanKind::Full => roots.first().and_then(|r| win::disk_used_bytes(r)).unwrap_or(0),
+            _ => Walker::new(&roots, exclude, &self.cancel).map(|e| e.size).sum(),
+        };
+        lock(&self.run).total_bytes = total;
+
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 4);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("scan-{i}"))
+            .start_handler(|_| win::enter_background_mode())
+            .build();
+        match pool {
+            Ok(pool) => pool.install(|| {
+                Walker::new(&roots, exclude, &self.cancel)
+                    .par_bridge()
+                    .for_each(|entry| self.scan_entry(entry))
+            }),
+            Err(e) => return self.finish(ScanOutcome::Failed, Some(e.to_string())),
+        }
+        self.flush_cache();
+        let outcome = if self.cancel.load(Ordering::SeqCst) { ScanOutcome::Cancelled } else { ScanOutcome::Completed };
+        self.finish(outcome, None);
+    }
+
+    fn finish(&self, outcome: ScanOutcome, error: Option<String>) {
+        let mut run = lock(&self.run);
+        let s = &mut run.status;
+        s.running = false;
+        s.outcome = Some(outcome);
+        s.finished_at = Some(now());
+        s.current_file = None;
+        s.error = error;
+        if outcome == ScanOutcome::Completed {
+            s.progress = 1.0;
+        }
+        let verb = match outcome {
+            ScanOutcome::Completed => "terminé",
+            ScanOutcome::Cancelled => "annulé",
+            ScanOutcome::Failed => "échoué",
+        };
+        let msg = format!(
+            "Scan {} {verb} : {} fichiers ({} en cache, {} ignorés), {} menace(s)",
+            s.kind.as_ref().map_or("", ScanKind::label),
+            s.files_scanned,
+            s.files_from_cache,
+            s.files_skipped,
+            s.threats.len()
+        );
+        drop(run);
+        self.log("scan_finished", &msg, None);
+    }
+
+    fn scan_entry(&self, entry: Entry) {
+        if self.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let path = entry.path.to_string_lossy().into_owned();
+        lock(&self.run).status.current_file = Some(path.clone());
+        let verdict = self.check_file(&entry, &path);
+
+        let mut run = lock(&self.run);
+        run.done_bytes += entry.size;
+        let s = &mut run.status;
+        match verdict {
+            Verdict::Skipped => s.files_skipped += 1,
+            Verdict::Cached => {
+                s.files_scanned += 1;
+                s.files_from_cache += 1;
+            }
+            Verdict::Clean => s.files_scanned += 1,
+            Verdict::Threat(t) => {
+                s.files_scanned += 1;
+                s.threats.push(t);
+            }
+        }
+    }
+
+    fn check_file(&self, e: &Entry, path: &str) -> Verdict {
+        if e.size == 0 {
+            return Verdict::Clean;
+        }
+        if e.size > MAX_FILE_SIZE {
+            return Verdict::Skipped;
+        }
+        let version = self.sigs.version() as i64;
+        // shortcut: cache key is (path, size, mtime); a timestomped edit keeping both
+        // would be missed until the next signature update. Add the NTFS ChangeTime later.
+        if self.store.is_clean(path, e.size as i64, e.mtime, version) {
+            return Verdict::Cached;
+        }
+        let Ok(hash) = scan::sha256_file(&e.path) else { return Verdict::Skipped };
+        let hex = sigdb::to_hex(&hash);
+        match self.sigs.lookup(&hash) {
+            Some(name) if !self.store.is_allowed(&hex) => Verdict::Threat(self.handle_threat(&e.path, name, &hex)),
+            _ => {
+                self.queue_clean((path.to_string(), e.size as i64, e.mtime));
+                Verdict::Clean
+            }
+        }
+    }
+
+    fn handle_threat(&self, path: &Path, name: &str, sha256: &str) -> Threat {
+        let shown = path.to_string_lossy().into_owned();
+        self.log("threat_detected", &format!("Menace détectée : {name}"), Some(&shown));
+        let (quarantine_id, error) = match self.quarantine_file(path, name) {
+            Ok(item) => (Some(item.id), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        Threat { path: shown, name: name.to_string(), sha256: sha256.to_string(), quarantine_id, error }
+    }
+
+    fn queue_clean(&self, row: CacheRow) {
+        let mut pending = lock(&self.pending_clean);
+        pending.push(row);
+        if pending.len() >= CACHE_BATCH {
+            let rows = std::mem::take(&mut *pending);
+            drop(pending);
+            let _ = self.store.mark_clean(&rows, self.sigs.version() as i64);
+        }
+    }
+
+    fn flush_cache(&self) {
+        let rows = std::mem::take(&mut *lock(&self.pending_clean));
+        if !rows.is_empty() {
+            let _ = self.store.mark_clean(&rows, self.sigs.version() as i64);
+        }
+    }
+
+    // ---------- quarantine ----------
+
+    /// Encrypts the file into the vault, then deletes the original. If the original
+    /// cannot be deleted (locked, running), the vault copy is dropped and an error returned.
+    pub fn quarantine_file(&self, path: &Path, threat: &str) -> Result<QuarantineItem> {
+        let shown = path.to_string_lossy().into_owned();
+        let fail = |e: io::Error| {
+            self.log("quarantine_failed", &format!("Mise en quarantaine impossible ({threat}) : {e}"), Some(&shown));
+            EngineError::Failed(format!("mise en quarantaine impossible : {e}"))
+        };
+        let size = fs::metadata(path).map_err(fail)?.len();
+        if size > MAX_FILE_SIZE {
+            return Err(fail(io::Error::other("fichier trop volumineux")));
+        }
+        let data = fs::read(path).map_err(fail)?;
+        let id = self.vault.store(&data).map_err(fail)?;
+        if let Err(e) = fs::remove_file(path) {
+            let _ = self.vault.remove(&id);
+            return Err(fail(e));
+        }
+        let item = QuarantineItem {
+            id,
+            original_path: shown.clone(),
+            sha256: sigdb::to_hex(&sigdb::sha256(&data)),
+            threat: threat.to_string(),
+            size: data.len() as u64,
+            quarantined_at: now(),
+        };
+        self.store.add_quarantine(&item)?;
+        self.log("quarantined", &format!("Mis en quarantaine : {threat}"), Some(&shown));
+        Ok(item)
+    }
+
+    pub fn list_quarantine(&self) -> Result<Vec<QuarantineItem>> {
+        Ok(self.store.quarantine_items()?)
+    }
+
+    fn item(&self, id: &str) -> Result<QuarantineItem> {
+        self.store
+            .quarantine_item(id)?
+            .ok_or_else(|| EngineError::NotFound(format!("élément de quarantaine inconnu : {id}")))
+    }
+
+    /// Puts the file back where it was and trusts its hash from now on.
+    pub fn restore(&self, id: &str) -> Result<QuarantineItem> {
+        let item = self.item(id)?;
+        let dest = Path::new(&item.original_path);
+        if dest.exists() {
+            return Err(EngineError::Invalid(format!("un fichier existe déjà à {}", item.original_path)));
+        }
+        let data = self.vault.load(id)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::File::create_new(dest).and_then(|mut f| io::Write::write_all(&mut f, &data))?;
+        self.store.allow(&item.sha256)?;
+        self.store.remove_quarantine(id)?;
+        self.vault.remove(id)?;
+        self.log("restored", &format!("Restauré et ajouté à la liste de confiance : {}", item.threat), Some(&item.original_path));
+        Ok(item)
+    }
+
+    /// Permanently deletes the encrypted copy.
+    pub fn delete_quarantined(&self, id: &str) -> Result<QuarantineItem> {
+        let item = self.item(id)?;
+        self.vault.remove(id)?;
+        self.store.remove_quarantine(id)?;
+        self.log("deleted", &format!("Supprimé définitivement : {}", item.threat), Some(&item.original_path));
+        Ok(item)
+    }
+
+    // ---------- logs ----------
+
+    pub fn logs(&self, limit: u32) -> Result<Vec<LogEntry>> {
+        Ok(self.store.events(limit.min(10_000))?)
+    }
+
+    pub fn export_logs(&self, format: ExportFormat) -> Result<String> {
+        let events = self.store.events(MAX_LOG_EXPORT)?;
+        Ok(match format {
+            ExportFormat::Json => serde_json::to_string_pretty(&events).map_err(|e| EngineError::Failed(e.to_string()))?,
+            ExportFormat::Csv => {
+                let mut out = String::from("id,horodatage_utc,type,message,chemin\r\n");
+                for e in &events {
+                    let cells = [
+                        e.id.to_string(),
+                        iso8601(e.ts),
+                        csv_cell(&e.kind),
+                        csv_cell(&e.message),
+                        csv_cell(e.path.as_deref().unwrap_or("")),
+                    ];
+                    out.push_str(&cells.join(","));
+                    out.push_str("\r\n");
+                }
+                out
+            }
+        })
+    }
+}
+
+/// Quotes a CSV cell and defuses spreadsheet formulas: file names are attacker-controlled.
+fn csv_cell(s: &str) -> String {
+    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{s}") } else { s.to_string() };
+    if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s }
+}
+
+/// Unix seconds to `YYYY-MM-DDTHH:MM:SSZ` (civil-from-days, H. Hinnant).
+fn iso8601(ts: i64) -> String {
+    let (days, secs) = (ts.div_euclid(86_400), ts.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    const TEST_FILE: &[u8] = b"AEGIDE-TEST-FILE-7c1d: harmless test file for the Aegide antivirus";
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("aegide-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn scan_and_wait(engine: &Arc<Engine>, dir: &Path) -> ScanStatus {
+        engine.start_scan(ScanKind::Custom { path: dir.to_string_lossy().into() }).unwrap();
+        for _ in 0..400 {
+            let s = engine.scan_status();
+            if !s.running {
+                return s;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("scan did not finish");
+    }
 
     #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
+    fn detect_quarantine_restore_delete() {
+        let root = temp_dir("flow");
+        let data = root.join("data");
+        let target = root.join("target");
+        fs::create_dir_all(target.join("sub")).unwrap();
+        let bad = target.join("sub").join("sample.txt");
+        fs::write(&bad, TEST_FILE).unwrap();
+        fs::write(target.join("clean.txt"), b"hello").unwrap();
+
+        let engine = Engine::open(&data, false).unwrap();
+        let s = scan_and_wait(&engine, &target);
+        assert_eq!(s.outcome, Some(ScanOutcome::Completed));
+        assert_eq!(s.progress, 1.0);
+        assert_eq!(s.files_scanned, 2);
+        assert_eq!(s.threats.len(), 1);
+        assert_eq!(s.threats[0].name, "Aegide-Test-File");
+        assert!(s.threats[0].quarantine_id.is_some(), "{:?}", s.threats[0].error);
+        assert!(!bad.exists());
+
+        let items = engine.list_quarantine().unwrap();
+        assert_eq!(items.len(), 1);
+        let stored = fs::read(data.join("quarantine").join(format!("{}.bin", items[0].id))).unwrap();
+        assert!(!stored.windows(TEST_FILE.len()).any(|w| w == TEST_FILE), "stored in clear");
+
+        assert!(matches!(engine.restore("..\\x"), Err(EngineError::NotFound(_))));
+
+        engine.restore(&items[0].id).unwrap();
+        assert_eq!(fs::read(&bad).unwrap(), TEST_FILE);
+        assert!(engine.list_quarantine().unwrap().is_empty());
+
+        // Restored file is trusted; clean.txt now comes from the verdict cache.
+        let s = scan_and_wait(&engine, &target);
+        assert!(s.threats.is_empty());
+        assert_eq!(s.files_from_cache, 1);
+        let s = scan_and_wait(&engine, &target);
+        assert_eq!(s.files_from_cache, 2);
+
+        // Quarantine survives a restart (DPAPI key reloaded), then permanent delete.
+        let item = engine.quarantine_file(&bad, "Manual").unwrap();
+        drop(engine);
+        let engine = Engine::open(&data, false).unwrap();
+        assert_eq!(engine.list_quarantine().unwrap().len(), 1);
+        engine.delete_quarantined(&item.id).unwrap();
+        assert!(engine.list_quarantine().unwrap().is_empty());
+        assert!(!data.join("quarantine").join(format!("{}.bin", item.id)).exists());
+
+        let kinds: Vec<String> = engine.logs(100).unwrap().into_iter().map(|e| e.kind).collect();
+        for k in ["scan_started", "threat_detected", "quarantined", "restored", "deleted", "scan_finished"] {
+            assert!(kinds.iter().any(|x| x == k), "missing event {k}");
+        }
+        let csv = engine.export_logs(ExportFormat::Csv).unwrap();
+        assert!(csv.starts_with("id,horodatage_utc,type,message,chemin\r\n"));
+        let json: Vec<LogEntry> = serde_json::from_str(&engine.export_logs(ExportFormat::Json).unwrap()).unwrap();
+        assert_eq!(json.len(), kinds.len());
+        drop(engine);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_custom_path_is_rejected() {
+        let root = temp_dir("missing");
+        let engine = Engine::open(&root.join("data"), false).unwrap();
+        let r = engine.start_scan(ScanKind::Custom { path: root.join("nope").to_string_lossy().into() });
+        assert!(matches!(r, Err(EngineError::Invalid(_))));
+        assert!(!engine.scan_status().running);
+    }
+
+    #[test]
+    fn csv_and_dates() {
+        assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso8601(1_796_837_901), "2026-12-09T17:38:21Z");
+        assert_eq!(iso8601(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(csv_cell("plain"), "plain");
+        assert_eq!(csv_cell("a,\"b\""), "\"a,\"\"b\"\"\"");
+        assert_eq!(csv_cell("=cmd()"), "'=cmd()");
     }
 }
