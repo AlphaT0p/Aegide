@@ -12,6 +12,13 @@
   --color-off: #f43f5e;    /* rouge : Désactivé */
   --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --font-mono: "Cascadia Mono", Consolas, monospace;
+
+  /* opacity only: composited on the GPU, no layout or repaint */
+  --animate-breathe: breathe 3.2s ease-in-out infinite;
+  @keyframes breathe {
+    0%, 100% { opacity: 0.55; }
+    50% { opacity: 1; }
+  }
 }
 
 :root { color-scheme: dark; }

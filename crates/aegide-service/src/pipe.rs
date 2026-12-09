@@ -1,0 +1,183 @@
+//! Named pipe server: ACL, one thread per client, per-request authorization.
+
+use crate::controller::Controller;
+use crate::wide;
+use aegide_ipc::{
+    CLIENT_ACCESS, Call, ErrorCode, MAX_LINE, Outcome, PIPE_NAME, Request, Response, RpcError,
+};
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::sync::Arc;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    CheckTokenMembership, CreateWellKnownSid, RevertToSelf, SECURITY_ATTRIBUTES,
+    SECURITY_MAX_SID_SIZE, TOKEN_QUERY, WinBuiltinAdministratorsSid,
+};
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+/// SYSTEM, Administrators and the pipe's owner: full control.
+/// Interactive users: connect + read + write data only (no new pipe instances).
+fn sddl() -> String {
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;{CLIENT_ACCESS:#x};;;IU)")
+}
+
+/// Creates the pipe and serves it on a background thread.
+/// Fails right away if another process already owns the pipe name.
+pub fn serve(ctrl: Arc<Controller>) -> io::Result<()> {
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide(&sddl()).as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // The descriptor lives as long as the process: never freed on purpose.
+    let sd = sd as usize;
+    let first = create_instance(sd, true)? as usize;
+
+    std::thread::Builder::new().name("pipe-server".into()).spawn(move || {
+        let mut next = Some(first as HANDLE);
+        loop {
+            let h = match next.take() {
+                Some(h) => h,
+                None => match create_instance(sd, false) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!("[aegide] création d'instance du pipe impossible : {e}");
+                        std::thread::sleep(Duration::from_secs(1));
+                        continue;
+                    }
+                },
+            };
+            let connected = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0
+                || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+            if !connected {
+                unsafe { CloseHandle(h) };
+                continue;
+            }
+            let ctrl = ctrl.clone();
+            let raw = h as usize;
+            std::thread::spawn(move || {
+                // File takes ownership and closes the handle on drop.
+                handle_client(unsafe { File::from_raw_handle(raw as HANDLE) }, &ctrl)
+            });
+        }
+    })?;
+    Ok(())
+}
+
+fn create_instance(sd: usize, first: bool) -> io::Result<HANDLE> {
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd as *mut c_void,
+        bInheritHandle: 0,
+    };
+    // FIRST_PIPE_INSTANCE: if malware already created \\.\pipe\aegide, we fail instead of sharing it.
+    let open_mode = PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
+    let h = unsafe {
+        CreateNamedPipeW(
+            wide(PIPE_NAME).as_ptr(),
+            open_mode,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            4096,
+            4096,
+            0,
+            &sa,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE { Err(io::Error::last_os_error()) } else { Ok(h) }
+}
+
+fn handle_client(pipe: File, ctrl: &Controller) {
+    let mut reader = BufReader::new(&pipe);
+    loop {
+        let mut line = String::new();
+        match (&mut reader).take(MAX_LINE).read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let too_long = line.len() as u64 >= MAX_LINE && !line.ends_with('\n');
+        let resp = if too_long {
+            error_response(0, ErrorCode::BadRequest, "requête trop longue".into())
+        } else {
+            dispatch(&line, &pipe, ctrl)
+        };
+        let mut out = serde_json::to_string(&resp).expect("response serializes");
+        out.push('\n');
+        if (&pipe).write_all(out.as_bytes()).is_err() || too_long {
+            return;
+        }
+    }
+}
+
+fn dispatch(line: &str, pipe: &File, ctrl: &Controller) -> Response {
+    let req: Request = match serde_json::from_str(line) {
+        Ok(r) => r,
+        Err(e) => return error_response(0, ErrorCode::BadRequest, format!("requête invalide : {e}")),
+    };
+    let outcome = match req.call {
+        Call::GetStatus => Outcome::Result(ctrl.status()),
+        Call::SetState(target) => {
+            let admin = target.lowers_protection() && client_is_admin(pipe.as_raw_handle());
+            match ctrl.set(target, admin) {
+                Ok(s) => Outcome::Result(s),
+                Err(e) => Outcome::Error(e),
+            }
+        }
+    };
+    Response { id: req.id, outcome }
+}
+
+fn error_response(id: u64, code: ErrorCode, message: String) -> Response {
+    Response { id, outcome: Outcome::Error(RpcError { code, message }) }
+}
+
+/// True if the client of this pipe runs with an elevated administrator token.
+/// A non-elevated (UAC-filtered) admin token has Administrators as deny-only: false.
+fn client_is_admin(pipe: HANDLE) -> bool {
+    unsafe {
+        if ImpersonateNamedPipeClient(pipe) == 0 {
+            return false;
+        }
+        let mut token: HANDLE = std::ptr::null_mut();
+        let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) != 0;
+        if RevertToSelf() == 0 {
+            // Never keep running with the client's identity.
+            std::process::abort();
+        }
+        if !opened {
+            return false;
+        }
+        let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut size = sid.len() as u32;
+        let mut member = 0;
+        let ok = CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            std::ptr::null_mut(),
+            sid.as_mut_ptr().cast(),
+            &mut size,
+        ) != 0
+            && CheckTokenMembership(token, sid.as_mut_ptr().cast(), &mut member) != 0;
+        CloseHandle(token);
+        ok && member != 0
+    }
+}
