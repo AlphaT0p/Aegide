@@ -9,14 +9,16 @@ pub mod win;
 use aegide_ipc::{ExportFormat, LogEntry, QuarantineItem, ScanKind, ScanOutcome, ScanStatus, Threat};
 use rayon::iter::{ParallelBridge, ParallelIterator};
 use scan::{Entry, Walker};
-use sigdb::SigDb;
+use sigdb::{Hash, SigDb};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use store::{CacheRow, Store, now};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::Duration;
+use store::{CacheRow, Store};
+pub use store::now;
 use vault::Vault;
 
 /// Larger files are skipped: malware is rarely this big, and hashing game assets would
@@ -69,22 +71,33 @@ struct ScanRun {
     done_bytes: u64,
 }
 
-enum Verdict {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
     Clean,
+    /// Clean, hash taken from the cache (file not read).
     Cached,
+    /// Empty, too large, not a regular file.
     Skipped,
-    Threat(Threat),
+    /// Locked or access denied.
+    Unreadable,
+    Malicious { name: String, sha256: String },
 }
 
 pub struct Engine {
     data_dir: PathBuf,
-    sigs: SigDb,
+    /// Swapped whole on update: readers keep the old mapping until they drop it.
+    sigs: RwLock<Arc<SigDb>>,
+    sig_update: Mutex<()>,
     store: Store,
     vault: Vault,
     run: Mutex<ScanRun>,
     cancel: AtomicBool,
-    pending_clean: Mutex<Vec<CacheRow>>,
+    /// Game mode: running scans wait between files.
+    suspended: AtomicBool,
+    pending_hashes: Mutex<Vec<CacheRow>>,
 }
+
+const SIG_FILE_KEY: &str = "sig_file";
 
 impl Engine {
     /// Opens (and creates on first start) the engine's data directory:
@@ -98,24 +111,89 @@ impl Engine {
         }
         let qdir = data_dir.join("quarantine");
         fs::create_dir_all(&qdir)?;
-        let sig_path = data_dir.join("signatures.bin");
+        let store = Store::open(&data_dir.join("aegide.db"))?;
+        let sig_name = store.meta(SIG_FILE_KEY).unwrap_or_else(|| "signatures.bin".into());
+        let sig_path = data_dir.join(&sig_name);
         if !sig_path.exists() {
             fs::write(&sig_path, sigdb::compile(sigdb::DEFAULT_SOURCE).map_err(EngineError::Failed)?)?;
         }
+        // Old databases a scan still had mapped during a hot swap.
+        for e in fs::read_dir(data_dir)?.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with("signatures") && n.ends_with(".bin") && n != sig_name {
+                let _ = fs::remove_file(e.path());
+            }
+        }
         let engine = Arc::new(Self {
             data_dir: data_dir.to_path_buf(),
-            sigs: SigDb::open(&sig_path)?,
-            store: Store::open(&data_dir.join("aegide.db"))?,
+            sigs: RwLock::new(Arc::new(SigDb::open(&sig_path)?)),
+            sig_update: Mutex::new(()),
+            store,
             vault: Vault::open(qdir, &data_dir.join("quarantine.key"))?,
             run: Mutex::new(ScanRun::default()),
             cancel: AtomicBool::new(false),
-            pending_clean: Mutex::new(Vec::new()),
+            suspended: AtomicBool::new(false),
+            pending_hashes: Mutex::new(Vec::new()),
         });
+        // Built-in signatures added by a newer version of Aegide.
+        engine.merge_signatures(sigdb::parse_source(sigdb::DEFAULT_SOURCE).map_err(EngineError::Failed)?)?;
         Ok(engine)
     }
 
+    fn sigs(&self) -> Arc<SigDb> {
+        self.sigs.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     pub fn signature_count(&self) -> u64 {
-        self.sigs.len() as u64
+        self.sigs().len() as u64
+    }
+
+    /// Adds unknown hashes: writes a new database file, maps it, then swaps it in.
+    /// Protection never stops: lookups use the old mapping until the swap.
+    pub fn merge_signatures(&self, new: Vec<(Hash, String)>) -> Result<usize> {
+        let _one_at_a_time = lock(&self.sig_update);
+        let current = self.sigs();
+        let fresh: Vec<_> = new.into_iter().filter(|(h, _)| current.lookup(h).is_none()).collect();
+        if fresh.is_empty() {
+            return Ok(0);
+        }
+        let mut all: Vec<(Hash, String)> = current.iter().map(|(h, n)| (h, n.to_string())).collect();
+        let before = all.len();
+        all.extend(fresh);
+        let image = sigdb::build(all).map_err(EngineError::Failed)?;
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let name = format!("signatures-{nanos}.bin");
+        let path = self.data_dir.join(&name);
+        fs::write(&path, &image)?;
+        let db = Arc::new(SigDb::open(&path)?);
+        let added = db.len() - before;
+        let old = self.data_dir.join(self.store.meta(SIG_FILE_KEY).unwrap_or_else(|| "signatures.bin".into()));
+        *self.sigs.write().unwrap_or_else(PoisonError::into_inner) = db;
+        self.store.set_meta(SIG_FILE_KEY, Some(&name))?;
+        drop(current);
+        let _ = fs::remove_file(old); // still mapped by a running scan: removed at next start
+        Ok(added)
+    }
+
+    pub fn setting(&self, key: &str) -> Option<String> {
+        self.store.meta(key)
+    }
+
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> Result<()> {
+        Ok(self.store.set_meta(key, value)?)
+    }
+
+    /// Game mode: running scans pause between files until resumed.
+    pub fn set_suspended(&self, on: bool) {
+        self.suspended.store(on, Ordering::SeqCst);
+    }
+
+    /// Real-time entry point: checks one file (hash cache first). Does not quarantine.
+    pub fn check_path(&self, path: &Path) -> Verdict {
+        let Some(e) = scan::entry_for(path.to_path_buf()) else { return Verdict::Skipped };
+        let v = self.check_file(&e, &e.path.to_string_lossy());
+        self.flush_cache();
+        v
     }
 
     pub fn log(&self, kind: &str, message: &str, path: Option<&str>) {
@@ -173,6 +251,7 @@ impl Engine {
     pub fn scan_status(&self) -> ScanStatus {
         let run = lock(&self.run);
         let mut s = run.status.clone();
+        s.suspended = s.running && self.suspended.load(Ordering::Relaxed);
         if s.running {
             s.progress = if run.total_bytes == 0 {
                 0.0
@@ -241,26 +320,33 @@ impl Engine {
     }
 
     fn scan_entry(&self, entry: Entry) {
+        while self.suspended.load(Ordering::Relaxed) && !self.cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(300));
+        }
         if self.cancel.load(Ordering::Relaxed) {
             return;
         }
         let path = entry.path.to_string_lossy().into_owned();
         lock(&self.run).status.current_file = Some(path.clone());
         let verdict = self.check_file(&entry, &path);
+        let threat = match &verdict {
+            Verdict::Malicious { name, sha256 } => Some(self.neutralize(&entry.path, name, sha256, "scan")),
+            _ => None,
+        };
 
         let mut run = lock(&self.run);
         run.done_bytes += entry.size;
         let s = &mut run.status;
         match verdict {
-            Verdict::Skipped => s.files_skipped += 1,
+            Verdict::Skipped | Verdict::Unreadable => s.files_skipped += 1,
             Verdict::Cached => {
                 s.files_scanned += 1;
                 s.files_from_cache += 1;
             }
             Verdict::Clean => s.files_scanned += 1,
-            Verdict::Threat(t) => {
+            Verdict::Malicious { .. } => {
                 s.files_scanned += 1;
-                s.threats.push(t);
+                s.threats.extend(threat);
             }
         }
     }
@@ -272,26 +358,36 @@ impl Engine {
         if e.size > MAX_FILE_SIZE {
             return Verdict::Skipped;
         }
-        let version = self.sigs.version() as i64;
         // shortcut: cache key is (path, size, mtime); a timestomped edit keeping both
-        // would be missed until the next signature update. Add the NTFS ChangeTime later.
-        if self.store.is_clean(path, e.size as i64, e.mtime, version) {
-            return Verdict::Cached;
-        }
-        let Ok(hash) = scan::sha256_file(&e.path) else { return Verdict::Skipped };
-        let hex = sigdb::to_hex(&hash);
-        match self.sigs.lookup(&hash) {
-            Some(name) if !self.store.is_allowed(&hex) => Verdict::Threat(self.handle_threat(&e.path, name, &hex)),
-            _ => {
-                self.queue_clean((path.to_string(), e.size as i64, e.mtime));
-                Verdict::Clean
+        // reuses the old hash. Add the NTFS ChangeTime to the key later.
+        let (hash, cached) = match self.store.cached_hash(path, e.size as i64, e.mtime) {
+            Some(h) => (h, true),
+            None => match scan::sha256_file(&e.path) {
+                Ok(h) => {
+                    self.queue_hash((path.to_string(), e.size as i64, e.mtime, h));
+                    (h, false)
+                }
+                Err(_) => return Verdict::Unreadable,
+            },
+        };
+        if let Some(name) = self.sigs().lookup(&hash) {
+            let hex = sigdb::to_hex(&hash);
+            if !self.store.is_allowed(&hex) {
+                return Verdict::Malicious { name: name.to_string(), sha256: hex };
             }
         }
+        if cached { Verdict::Cached } else { Verdict::Clean }
     }
 
-    fn handle_threat(&self, path: &Path, name: &str, sha256: &str) -> Threat {
+    /// Logs a detection and moves the file to quarantine. `origin`: "scan", "temps réel"...
+    pub fn neutralize(&self, path: &Path, name: &str, sha256: &str, origin: &str) -> Threat {
         let shown = path.to_string_lossy().into_owned();
-        self.log("threat_detected", &format!("Menace détectée : {name}"), Some(&shown));
+        self.log("threat_detected", &format!("Menace détectée ({origin}) : {name}"), Some(&shown));
+        if is_windows_file(path) {
+            let error = "fichier système Windows : non isolé par sécurité".to_string();
+            self.log("quarantine_failed", &format!("{name} : {error}"), Some(&shown));
+            return Threat { path: shown, name: name.into(), sha256: sha256.into(), quarantine_id: None, error: Some(error) };
+        }
         let (quarantine_id, error) = match self.quarantine_file(path, name) {
             Ok(item) => (Some(item.id), None),
             Err(e) => (None, Some(e.to_string())),
@@ -299,20 +395,20 @@ impl Engine {
         Threat { path: shown, name: name.to_string(), sha256: sha256.to_string(), quarantine_id, error }
     }
 
-    fn queue_clean(&self, row: CacheRow) {
-        let mut pending = lock(&self.pending_clean);
+    fn queue_hash(&self, row: CacheRow) {
+        let mut pending = lock(&self.pending_hashes);
         pending.push(row);
         if pending.len() >= CACHE_BATCH {
             let rows = std::mem::take(&mut *pending);
             drop(pending);
-            let _ = self.store.mark_clean(&rows, self.sigs.version() as i64);
+            let _ = self.store.cache_hashes(&rows);
         }
     }
 
     fn flush_cache(&self) {
-        let rows = std::mem::take(&mut *lock(&self.pending_clean));
+        let rows = std::mem::take(&mut *lock(&self.pending_hashes));
         if !rows.is_empty() {
-            let _ = self.store.mark_clean(&rows, self.sigs.version() as i64);
+            let _ = self.store.cache_hashes(&rows);
         }
     }
 
@@ -389,8 +485,13 @@ impl Engine {
 
     // ---------- logs ----------
 
-    pub fn logs(&self, limit: u32) -> Result<Vec<LogEntry>> {
-        Ok(self.store.events(limit.min(10_000))?)
+    /// Most recent first, or with `after_id` the newer events oldest first.
+    pub fn logs(&self, limit: u32, after_id: Option<i64>) -> Result<Vec<LogEntry>> {
+        let limit = limit.min(10_000);
+        Ok(match after_id {
+            Some(id) => self.store.events_after(id, limit)?,
+            None => self.store.events(limit)?,
+        })
     }
 
     pub fn export_logs(&self, format: ExportFormat) -> Result<String> {
@@ -416,6 +517,15 @@ impl Engine {
     }
 }
 
+/// Files of Windows itself (outside its Temp folder) are never quarantined or killed:
+/// a bad feed entry must not be able to break the system.
+pub fn is_windows_file(path: &Path) -> bool {
+    let Ok(root) = std::env::var("SystemRoot") else { return false };
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    let (p, root) = (lower(path), lower(Path::new(&root)));
+    p.starts_with(&format!("{root}\\")) && !p.starts_with(&format!("{root}\\temp\\"))
+}
+
 /// Quotes a CSV cell and defuses spreadsheet formulas: file names are attacker-controlled.
 fn csv_cell(s: &str) -> String {
     let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{s}") } else { s.to_string() };
@@ -423,7 +533,7 @@ fn csv_cell(s: &str) -> String {
 }
 
 /// Unix seconds to `YYYY-MM-DDTHH:MM:SSZ` (civil-from-days, H. Hinnant).
-fn iso8601(ts: i64) -> String {
+pub fn iso8601(ts: i64) -> String {
     let (days, secs) = (ts.div_euclid(86_400), ts.rem_euclid(86_400));
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -510,7 +620,7 @@ mod tests {
         assert!(engine.list_quarantine().unwrap().is_empty());
         assert!(!data.join("quarantine").join(format!("{}.bin", item.id)).exists());
 
-        let kinds: Vec<String> = engine.logs(100).unwrap().into_iter().map(|e| e.kind).collect();
+        let kinds: Vec<String> = engine.logs(100, None).unwrap().into_iter().map(|e| e.kind).collect();
         for k in ["scan_started", "threat_detected", "quarantined", "restored", "deleted", "scan_finished"] {
             assert!(kinds.iter().any(|x| x == k), "missing event {k}");
         }
@@ -518,6 +628,36 @@ mod tests {
         assert!(csv.starts_with("id,horodatage_utc,type,message,chemin\r\n"));
         let json: Vec<LogEntry> = serde_json::from_str(&engine.export_logs(ExportFormat::Json).unwrap()).unwrap();
         assert_eq!(json.len(), kinds.len());
+        drop(engine);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hot_signature_update_uses_hash_cache() {
+        let root = temp_dir("hot");
+        let data = root.join("data");
+        let file = root.join("sample.bin");
+        fs::write(&file, b"brand new malware sample").unwrap();
+        let engine = Engine::open(&data, false).unwrap();
+        let base = engine.signature_count();
+        assert_eq!(engine.check_path(&file), Verdict::Clean);
+        assert_eq!(engine.check_path(&file), Verdict::Cached);
+
+        let hash = sigdb::sha256(b"brand new malware sample");
+        assert_eq!(engine.merge_signatures(vec![(hash, "Feed.Test".into())]).unwrap(), 1);
+        assert_eq!(engine.merge_signatures(vec![(hash, "Feed.Test".into())]).unwrap(), 0);
+        assert_eq!(engine.signature_count(), base + 1);
+        // Detected from the cached hash, without re-reading the file.
+        let v = engine.check_path(&file);
+        assert!(matches!(&v, Verdict::Malicious { name, .. } if name == "Feed.Test"), "{v:?}");
+
+        // The merged database survives a restart; the old file was removed.
+        drop(engine);
+        let engine = Engine::open(&data, false).unwrap();
+        assert_eq!(engine.signature_count(), base + 1);
+        let sig_files = fs::read_dir(&data).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("signatures")).count();
+        assert_eq!(sig_files, 1);
+        assert_eq!(engine.logs(10, Some(i64::MAX)).unwrap().len(), 0);
         drop(engine);
         let _ = fs::remove_dir_all(&root);
     }
@@ -539,5 +679,9 @@ mod tests {
         assert_eq!(csv_cell("plain"), "plain");
         assert_eq!(csv_cell("a,\"b\""), "\"a,\"\"b\"\"\"");
         assert_eq!(csv_cell("=cmd()"), "'=cmd()");
+        let win = std::env::var("SystemRoot").unwrap();
+        assert!(is_windows_file(&Path::new(&win).join(r"System32\notepad.exe")));
+        assert!(!is_windows_file(&Path::new(&win).join(r"Temp\x.exe")));
+        assert!(!is_windows_file(Path::new(r"C:\Users\x\Downloads\a.exe")));
     }
 }

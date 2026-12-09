@@ -2,12 +2,18 @@ import { invoke } from '@tauri-apps/api/core'
 
 // Mirrors crates/aegide-ipc (serde snake_case).
 export type ProtState = 'active' | 'paused' | 'disabled'
+export type GameModeSetting = 'auto' | 'on' | 'off'
 export type Status = {
   state: ProtState
   pause_remaining_secs: number | null
   emergency_off: boolean
   version: string
   signatures: number
+  signatures_updated_at: number | null
+  signatures_updating: boolean
+  feed_configured: boolean
+  feed_error: string | null
+  game_mode: { active: boolean; setting: GameModeSetting; reason: string | null }
 }
 export type Target = { state: 'active' } | { state: 'paused'; minutes: number } | { state: 'disabled' }
 export type ScanKind = { kind: 'quick' } | { kind: 'full' } | { kind: 'custom'; path: string }
@@ -27,6 +33,7 @@ export type ScanStatus = {
   files_from_cache: number
   files_skipped: number
   current_file: string | null
+  suspended: boolean
   threats: Threat[]
   started_at: number | null
   finished_at: number | null

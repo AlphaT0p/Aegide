@@ -8,11 +8,15 @@
 //! Other commands talk to the running service: see USAGE.
 
 mod controller;
+mod feed;
+mod game;
 mod pipe;
+mod realtime;
 
 use aegide_engine::Engine;
 use aegide_ipc::{
-    Call, ExportFormat, LogEntry, PIPE_NAME, QuarantineItem, ScanKind, ScanStatus, State, Status, Target,
+    Call, ExportFormat, GameModeSetting, LogEntry, QuarantineItem, ScanKind, ScanStatus, State, Status,
+    Target,
 };
 use controller::Controller;
 use std::error::Error;
@@ -35,10 +39,39 @@ const ERROR_SERVICE_EXISTS: i32 = 1073;
 
 type Res = Result<(), Box<dyn Error>>;
 
-/// Everything the pipe dispatcher needs.
+/// Everything the pipe dispatcher and the background workers share.
 pub struct Core {
     pub ctrl: Arc<Controller>,
     pub engine: Arc<Engine>,
+    pub game: game::GameMode,
+    pub feed: feed::Feed,
+    pub data_dir: PathBuf,
+}
+
+/// Applies game mode effects when it flips: scans wait, the whole service drops to
+/// background priority + EcoQoS (the feed checks `game.is_active()` itself).
+pub fn apply_game_mode(core: &Core) {
+    if let Some(on) = core.game.transition() {
+        core.engine.set_suspended(on);
+        aegide_engine::win::set_process_background(on);
+        let msg = match core.game.status().reason {
+            Some(r) if on => format!("Mode Jeu activé ({r})"),
+            _ => "Mode Jeu désactivé".to_string(),
+        };
+        core.engine.log("game_mode", &msg, None);
+    }
+}
+
+pub fn full_status(core: &Core) -> Status {
+    Status {
+        signatures: core.engine.signature_count(),
+        signatures_updated_at: feed::updated_at(core),
+        signatures_updating: core.feed.running(),
+        feed_configured: core.engine.setting(feed::KEY_SETTING).is_some(),
+        feed_error: core.feed.error(),
+        game_mode: core.game.status(),
+        ..core.ctrl.status()
+    }
 }
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -58,6 +91,8 @@ Usage : aegide-service <commande>
   Scan
     --scan <quick|full|chemin>  lance un scan et affiche la progression
     --cancel-scan             annule le scan en cours
+  Mode Jeu
+    --game-mode <auto|on|off> détection automatique, ou forcé
   Quarantaine
     --quarantine              liste les fichiers isolés
     --restore <id>            restaure un fichier (administrateur)
@@ -66,6 +101,8 @@ Usage : aegide-service <commande>
     --logs [n]                affiche les n derniers événements (50 par défaut)
     --export <csv|json>       exporte le journal sur la sortie standard
   Signatures
+    --update-signatures       télécharge maintenant le flux MalwareBazaar
+    --set-feed-key <clé>      clé abuse.ch du flux, \"\" pour la retirer (administrateur)
     --compile-signatures <entrée.txt> <sortie.bin>";
 
 fn main() -> ExitCode {
@@ -80,6 +117,13 @@ fn main() -> ExitCode {
         ["--status"] => rpc::<Status>(Call::GetStatus).map(|s| print_status(&s)),
         ["--set-state", t] => parse_target(t).and_then(|t| rpc::<Status>(Call::SetState(t))).map(|s| print_status(&s)),
         ["--scan", what] => scan(what),
+        ["--game-mode", m] => parse_game_mode(m)
+            .and_then(|mode| rpc::<Status>(Call::SetGameMode { mode }))
+            .map(|s| print_status(&s)),
+        ["--update-signatures"] => rpc::<serde_json::Value>(Call::UpdateSignatures)
+            .map(|_| println!("Mise à jour lancée en arrière-plan : voir --status et --logs.")),
+        ["--set-feed-key", key] => rpc::<serde_json::Value>(Call::SetFeedKey { key: key.to_string() })
+            .map(|_| println!("Clé abuse.ch enregistrée.")),
         ["--cancel-scan"] => rpc::<ScanStatus>(Call::CancelScan).map(|_| println!("Annulation demandée.")),
         ["--quarantine"] => rpc::<Vec<QuarantineItem>>(Call::ListQuarantine).map(|v| print_quarantine(&v)),
         ["--restore", id] => rpc::<QuarantineItem>(Call::RestoreQuarantine { id: id.to_string() })
@@ -119,6 +163,15 @@ fn parse_target(s: &str) -> Result<Target, Box<dyn Error>> {
     }
 }
 
+fn parse_game_mode(s: &str) -> Result<GameModeSetting, Box<dyn Error>> {
+    match s {
+        "auto" => Ok(GameModeSetting::Auto),
+        "on" => Ok(GameModeSetting::On),
+        "off" => Ok(GameModeSetting::Off),
+        _ => Err("mode inconnu (auto | on | off)".into()),
+    }
+}
+
 fn parse_scan(s: &str) -> Result<ScanKind, Box<dyn Error>> {
     Ok(match s {
         "quick" => ScanKind::Quick,
@@ -138,7 +191,24 @@ fn print_status(s: &Status) {
     if s.emergency_off {
         println!("Coupure d'urgence : OUI (registre HKLM\\{}\\{})", controller::EMERGENCY_KEY, controller::EMERGENCY_VALUE);
     }
-    println!("Signatures : {}", s.signatures);
+    let gm = &s.game_mode;
+    let setting = match gm.setting {
+        GameModeSetting::Auto => "auto",
+        GameModeSetting::On => "forcé",
+        GameModeSetting::Off => "désactivé",
+    };
+    match (&gm.reason, gm.active) {
+        (Some(r), true) => println!("Mode Jeu : ACTIF ({r}) [réglage : {setting}]"),
+        _ => println!("Mode Jeu : inactif [réglage : {setting}]"),
+    }
+    let updated = s.signatures_updated_at.map_or("jamais".into(), aegide_engine::iso8601);
+    println!("Signatures : {} (flux MalwareBazaar : {updated}{})", s.signatures, if s.signatures_updating { ", en cours" } else { "" });
+    if !s.feed_configured {
+        println!("  Clé abuse.ch absente : aegide-service --set-feed-key <clé>");
+    }
+    if let Some(e) = &s.feed_error {
+        println!("  Dernière erreur du flux : {e}");
+    }
     println!("Version : {}", s.version);
 }
 
@@ -175,7 +245,7 @@ fn print_quarantine(items: &[QuarantineItem]) {
 }
 
 fn logs(n: u32) -> Res {
-    let entries: Vec<LogEntry> = rpc(Call::GetLogs { limit: n })?;
+    let entries: Vec<LogEntry> = rpc(Call::GetLogs { limit: n, after_id: None })?;
     for e in entries.iter().rev() {
         println!("#{} [{}] {} {}", e.id, e.kind, e.message, e.path.as_deref().unwrap_or(""));
     }
@@ -218,15 +288,24 @@ fn start_core(service: bool) -> Res {
     let dir = data_dir(service)?;
     let engine = Engine::open(&dir, service).map_err(|e| format!("moteur ({}) : {e}", dir.display()))?;
     engine.log("service_started", &format!("Moteur démarré, {} signatures", engine.signature_count()), None);
-    let core = Arc::new(Core { ctrl: Controller::new(emergency), engine });
-    pipe::serve(core).map_err(|e| format!("impossible d'ouvrir {PIPE_NAME} ({e}). Le service tourne-t-il déjà ?"))?;
+    let core = Arc::new(Core {
+        ctrl: Controller::new(emergency),
+        engine,
+        game: game::GameMode::default(),
+        feed: feed::Feed::default(),
+        data_dir: dir.clone(),
+    });
+    pipe::serve(core.clone())
+        .map_err(|e| format!("impossible d'ouvrir {} ({e}). Le service tourne-t-il déjà ?", aegide_ipc::pipe_name()))?;
+    realtime::start(core.clone());
+    feed::start(core);
     eprintln!("[aegide] données : {}", dir.display());
     Ok(())
 }
 
 fn run_console() -> Res {
     start_core(false)?;
-    eprintln!("[aegide] mode console, écoute sur {PIPE_NAME}. Ctrl+C pour quitter.");
+    eprintln!("[aegide] mode console, écoute sur {}. Ctrl+C pour quitter.", aegide_ipc::pipe_name());
     loop {
         std::thread::park();
     }
@@ -380,5 +459,7 @@ mod tests {
         assert_eq!(parse_scan("full").unwrap(), ScanKind::Full);
         let ScanKind::Custom { path } = parse_scan("some\\dir").unwrap() else { panic!() };
         assert!(std::path::Path::new(&path).is_absolute());
+        assert_eq!(parse_game_mode("on").unwrap(), GameModeSetting::On);
+        assert!(parse_game_mode("maybe").is_err());
     }
 }

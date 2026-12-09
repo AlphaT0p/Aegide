@@ -1,10 +1,10 @@
 //! Named pipe server: ACL, one thread per client, per-request authorization.
 
-use crate::{Core, wide};
+use crate::{Core, apply_game_mode, feed, full_status, wide};
 use aegide_engine::EngineError;
 use aegide_ipc::{
-    CLIENT_ACCESS, Call, ErrorCode, MAX_REQUEST, Outcome, PIPE_NAME, Request, Response, RpcError,
-    State, Status, Target,
+    CLIENT_ACCESS, Call, ErrorCode, MAX_REQUEST, Outcome, Request, Response, RpcError,
+    State, Target,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -97,7 +97,7 @@ fn create_instance(sd: usize, first: bool) -> io::Result<HANDLE> {
     let open_mode = PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
     let h = unsafe {
         CreateNamedPipeW(
-            wide(PIPE_NAME).as_ptr(),
+            wide(&aegide_ipc::pipe_name()).as_ptr(),
             open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
@@ -110,7 +110,7 @@ fn create_instance(sd: usize, first: bool) -> io::Result<HANDLE> {
     if h == INVALID_HANDLE_VALUE { Err(io::Error::last_os_error()) } else { Ok(h) }
 }
 
-fn handle_client(pipe: File, core: &Core) {
+fn handle_client(pipe: File, core: &Arc<Core>) {
     let mut reader = BufReader::new(&pipe);
     loop {
         let mut line = String::new();
@@ -132,7 +132,7 @@ fn handle_client(pipe: File, core: &Core) {
     }
 }
 
-fn dispatch(line: &str, pipe: &File, core: &Core) -> Response {
+fn dispatch(line: &str, pipe: &File, core: &Arc<Core>) -> Response {
     let req: Request = match serde_json::from_str(line) {
         Ok(r) => r,
         Err(e) => return error_response(0, ErrorCode::BadRequest, format!("requête invalide : {e}")),
@@ -149,13 +149,12 @@ fn dispatch(line: &str, pipe: &File, core: &Core) -> Response {
     Response { id: req.id, outcome }
 }
 
-fn handle(call: Call, core: &Core) -> Result<Value, RpcError> {
-    let Core { ctrl, engine } = core;
-    let status = |s: Status| Status { signatures: engine.signature_count(), ..s };
+fn handle(call: Call, core: &Arc<Core>) -> Result<Value, RpcError> {
+    let Core { ctrl, engine, game, .. } = &**core;
     match call {
-        Call::GetStatus => json(status(ctrl.status())),
+        Call::GetStatus => json(full_status(core)),
         Call::SetState(target) => {
-            let s = ctrl.set(target.clone())?;
+            ctrl.set(target.clone())?;
             if target == Target::Disabled {
                 engine.cancel_scan();
             }
@@ -165,7 +164,31 @@ fn handle(call: Call, core: &Core) -> Result<Value, RpcError> {
                 Target::Disabled => "désactivée".to_string(),
             };
             engine.log("state_changed", &format!("Protection {label}"), None);
-            json(status(s))
+            json(full_status(core))
+        }
+        Call::SetGameMode { mode } => {
+            game.set_setting(mode);
+            apply_game_mode(core);
+            json(full_status(core))
+        }
+        Call::ReportFullscreen { active } => {
+            game.report_fullscreen(active);
+            apply_game_mode(core);
+            Ok(Value::Null)
+        }
+        Call::UpdateSignatures => feed::trigger(core).map(|()| Value::Null),
+        Call::SetFeedKey { key } => {
+            let key = key.trim();
+            if !key.is_empty() && !feed::valid_key(key) {
+                return Err(RpcError { code: ErrorCode::InvalidParams, message: "clé abuse.ch invalide".into() });
+            }
+            engine.set_setting(feed::KEY_SETTING, (!key.is_empty()).then_some(key)).map_err(engine_error)?;
+            core.feed.set_error(None);
+            engine.log("feed_key_changed", if key.is_empty() { "Clé abuse.ch retirée" } else { "Clé abuse.ch enregistrée" }, None);
+            if !key.is_empty() {
+                let _ = feed::trigger(core); // first download right away when possible
+            }
+            Ok(Value::Null)
         }
         Call::StartScan(kind) => {
             if ctrl.status().state == State::Disabled {
@@ -185,7 +208,7 @@ fn handle(call: Call, core: &Core) -> Result<Value, RpcError> {
         Call::ListQuarantine => json(engine.list_quarantine().map_err(engine_error)?),
         Call::RestoreQuarantine { id } => json(engine.restore(&id).map_err(engine_error)?),
         Call::DeleteQuarantine { id } => json(engine.delete_quarantined(&id).map_err(engine_error)?),
-        Call::GetLogs { limit } => json(engine.logs(limit).map_err(engine_error)?),
+        Call::GetLogs { limit, after_id } => json(engine.logs(limit, after_id).map_err(engine_error)?),
         Call::ExportLogs { format } => json(engine.export_logs(format).map_err(engine_error)?),
     }
 }

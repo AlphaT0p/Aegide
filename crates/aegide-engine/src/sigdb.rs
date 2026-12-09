@@ -11,6 +11,7 @@
 use memmap2::Mmap;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -43,10 +44,9 @@ pub fn parse_hex(s: &str) -> Option<Hash> {
     Some(h)
 }
 
-/// Compiles `<sha256> <name>` lines (`#` comments allowed) into a database image.
-pub fn compile(source: &str) -> Result<Vec<u8>, String> {
-    let mut names: Vec<String> = Vec::new();
-    let mut entries: Vec<(Hash, u32)> = Vec::new();
+/// Parses `<sha256> <name>` lines (`#` comments allowed).
+pub fn parse_source(source: &str) -> Result<Vec<(Hash, String)>, String> {
+    let mut out = Vec::new();
     for (n, line) in source.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -56,17 +56,29 @@ pub fn compile(source: &str) -> Result<Vec<u8>, String> {
             .split_once(char::is_whitespace)
             .ok_or(format!("ligne {} : nom de menace manquant", n + 1))?;
         let hash = parse_hex(hex).ok_or(format!("ligne {} : hash SHA-256 invalide", n + 1))?;
-        let name = name.trim();
-        let idx = match names.iter().position(|x| x == name) {
-            Some(i) => i,
-            None => {
-                names.push(name.to_string());
-                names.len() - 1
-            }
-        };
-        entries.push((hash, idx as u32));
+        out.push((hash, name.trim().to_string()));
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// Compiles `<sha256> <name>` lines into a database image.
+pub fn compile(source: &str) -> Result<Vec<u8>, String> {
+    build(parse_source(source)?)
+}
+
+/// Builds a database image; on duplicate hashes the first entry wins.
+pub fn build(source: Vec<(Hash, String)>) -> Result<Vec<u8>, String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut index: HashMap<String, u32> = HashMap::new();
+    let mut entries: Vec<(Hash, u32)> = Vec::with_capacity(source.len());
+    for (hash, name) in source {
+        let idx = *index.entry(name).or_insert_with_key(|n| {
+            names.push(n.clone());
+            names.len() as u32 - 1
+        });
+        entries.push((hash, idx));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0)); // stable: keeps the first of equal hashes
     entries.dedup_by(|a, b| a.0 == b.0);
 
     let names_offset = HEADER + entries.len() * ENTRY;
@@ -91,7 +103,6 @@ pub struct SigDb {
     map: Mmap,
     count: usize,
     names: Vec<String>,
-    version: u64,
 }
 
 impl SigDb {
@@ -129,13 +140,25 @@ impl SigDb {
             names.push(String::from_utf8(bytes.to_vec()).map_err(|_| bad("noms"))?);
             p += len;
         }
-        // Changes whenever the content changes: invalidates the verdict cache on update.
-        let version = u64::from_le_bytes(sha256(&map)[..8].try_into().unwrap());
-        Ok(Self { map, count, names, version })
+        Ok(Self { map, count, names })
+    }
+
+    fn entries(&self) -> &[u8] {
+        &self.map[HEADER..HEADER + self.count * ENTRY]
+    }
+
+    fn name(&self, e: &[u8]) -> &str {
+        let idx = u32::from_le_bytes(e[32..36].try_into().unwrap()) as usize;
+        self.names.get(idx).map_or("Signature inconnue", String::as_str)
+    }
+
+    /// Every (hash, name) pair, sorted by hash.
+    pub fn iter(&self) -> impl Iterator<Item = (Hash, &str)> {
+        self.entries().chunks_exact(ENTRY).map(|e| (e[..32].try_into().unwrap(), self.name(e)))
     }
 
     pub fn lookup(&self, hash: &Hash) -> Option<&str> {
-        let entries = &self.map[HEADER..HEADER + self.count * ENTRY];
+        let entries = self.entries();
         let (mut lo, mut hi) = (0, self.count);
         while lo < hi {
             let mid = (lo + hi) / 2;
@@ -143,17 +166,10 @@ impl SigDb {
             match e[..32].cmp(hash) {
                 Ordering::Less => lo = mid + 1,
                 Ordering::Greater => hi = mid,
-                Ordering::Equal => {
-                    let idx = u32::from_le_bytes(e[32..36].try_into().unwrap()) as usize;
-                    return Some(self.names.get(idx).map_or("Signature inconnue", String::as_str));
-                }
+                Ordering::Equal => return Some(self.name(e)),
             }
         }
         None
-    }
-
-    pub fn version(&self) -> u64 {
-        self.version
     }
 
     pub fn len(&self) -> usize {
@@ -185,6 +201,11 @@ mod tests {
         assert_eq!(db.lookup(&sha256(b"a")), Some("Worm.A"));
         assert_eq!(db.lookup(&sha256(b"b")), Some("Trojan.B"));
         assert_eq!(db.lookup(&sha256(b"c")), None);
+        let all: Vec<_> = db.iter().map(|(h, n)| (h, n.to_string())).collect();
+        assert_eq!(all.len(), 2);
+        assert!(all[0].0 < all[1].0);
+        let rebuilt = open_bytes("rb", &build(all).unwrap()).unwrap();
+        assert_eq!(rebuilt.lookup(&sha256(b"a")), Some("Worm.A"));
     }
 
     #[test]

@@ -18,6 +18,15 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 pub const PIPE_NAME: &str = r"\\.\pipe\aegide";
 
+/// Development: `AEGIDE_PIPE=\\.\pipe\aegide-dev` runs a console engine and its clients
+/// next to an installed service. Only names under the Aegide prefix are accepted.
+pub fn pipe_name() -> String {
+    std::env::var("AEGIDE_PIPE")
+        .ok()
+        .filter(|p| p.strip_prefix(PIPE_NAME).is_some_and(|rest| rest.starts_with('-') && rest.len() > 1))
+        .unwrap_or_else(|| PIPE_NAME.to_string())
+}
+
 /// Rights a client asks for, and the only rights the pipe ACL grants to ordinary users.
 /// Deliberately excludes FILE_APPEND_DATA (= FILE_CREATE_PIPE_INSTANCE on pipes), so a
 /// user process cannot open a rogue server instance of our pipe.
@@ -80,6 +89,24 @@ pub enum ExportFormat {
     Json,
 }
 
+/// Game mode: automatic detection, or forced by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameModeSetting {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GameModeStatus {
+    pub active: bool,
+    pub setting: GameModeSetting,
+    /// Why it is active: "plein écran", a game process name, "forcé".
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum Call {
@@ -91,8 +118,19 @@ pub enum Call {
     ListQuarantine,
     RestoreQuarantine { id: String },
     DeleteQuarantine { id: String },
-    GetLogs { limit: u32 },
+    /// Most recent first; with `after_id`, only newer events (notification polling).
+    GetLogs {
+        limit: u32,
+        #[serde(default)]
+        after_id: Option<i64>,
+    },
     ExportLogs { format: ExportFormat },
+    SetGameMode { mode: GameModeSetting },
+    /// Sent by the UI from the user's session (the service cannot see the desktop).
+    ReportFullscreen { active: bool },
+    UpdateSignatures,
+    /// abuse.ch Auth-Key for the MalwareBazaar feed (empty string removes it).
+    SetFeedKey { key: String },
 }
 
 impl Call {
@@ -100,7 +138,7 @@ impl Call {
     pub fn requires_admin(&self) -> bool {
         match self {
             Call::SetState(t) => t.lowers_protection(),
-            Call::RestoreQuarantine { .. } | Call::DeleteQuarantine { .. } => true,
+            Call::RestoreQuarantine { .. } | Call::DeleteQuarantine { .. } | Call::SetFeedKey { .. } => true,
             _ => false,
         }
     }
@@ -123,6 +161,14 @@ pub struct Status {
     pub version: String,
     /// Number of hashes in the loaded signature database.
     pub signatures: u64,
+    /// Last successful feed download (Unix seconds).
+    pub signatures_updated_at: Option<i64>,
+    pub signatures_updating: bool,
+    /// An abuse.ch Auth-Key is configured.
+    pub feed_configured: bool,
+    /// Last feed failure, cleared on success.
+    pub feed_error: Option<String>,
+    pub game_mode: GameModeStatus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +203,8 @@ pub struct ScanStatus {
     /// Unreadable (locked, denied) or too large.
     pub files_skipped: u64,
     pub current_file: Option<String>,
+    /// Paused by game mode.
+    pub suspended: bool,
     pub threats: Vec<Threat>,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
@@ -247,7 +295,7 @@ fn open_pipe() -> Result<File, ClientError> {
             // Identification level only: a rogue server squatting the pipe name can
             // read who we are but can never act as us (no privilege escalation).
             .security_qos_flags(SECURITY_IDENTIFICATION)
-            .open(PIPE_NAME);
+            .open(pipe_name());
         match opened {
             Ok(f) => return Ok(f),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(ClientError::ServiceUnavailable),
@@ -312,6 +360,13 @@ mod tests {
             Call::ExportLogs { format: ExportFormat::Csv },
             json!({"method":"export_logs","params":{"format":"csv"}}),
         );
+        roundtrip(
+            Call::SetGameMode { mode: GameModeSetting::Auto },
+            json!({"method":"set_game_mode","params":{"mode":"auto"}}),
+        );
+        // Phase 1 clients send no after_id.
+        let old: Request = serde_json::from_value(json!({"id":1,"method":"get_logs","params":{"limit":5}})).unwrap();
+        assert_eq!(old.call, Call::GetLogs { limit: 5, after_id: None });
     }
 
     #[test]
@@ -340,5 +395,8 @@ mod tests {
         assert!(!Call::StartScan(ScanKind::Full).requires_admin());
         assert!(!Call::ListQuarantine.requires_admin());
         assert!(!Call::ExportLogs { format: ExportFormat::Json }.requires_admin());
+        assert!(Call::SetFeedKey { key: "k".into() }.requires_admin());
+        assert!(!Call::SetGameMode { mode: GameModeSetting::On }.requires_admin());
+        assert!(!Call::ReportFullscreen { active: true }.requires_admin());
     }
 }

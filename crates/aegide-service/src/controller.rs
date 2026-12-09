@@ -68,7 +68,13 @@ impl Controller {
             }),
             emergency_off: self.emergency_off,
             version: env!("CARGO_PKG_VERSION").into(),
-            signatures: 0, // filled in by the dispatcher, which owns the engine
+            // Filled in by crate::full_status, which owns the engine and the feed.
+            signatures: 0,
+            signatures_updated_at: None,
+            signatures_updating: false,
+            feed_configured: false,
+            feed_error: None,
+            game_mode: Default::default(),
         }
     }
 

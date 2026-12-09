@@ -1,0 +1,64 @@
+# Builds the signed NSIS installer (UI + aegide-service sidecar) and publishes a GitHub
+# Release with latest.json for the in-app updater.
+#
+# Trigger: push a tag matching the version in apps/ui/src-tauri/tauri.conf.json
+#   git tag v0.3.0 && git push origin v0.3.0
+# or run it by hand from the Actions tab (the release is tagged from that version).
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   TAURI_SIGNING_PRIVATE_KEY           content of %USERPROFILE%\.tauri\aegide-updater.key
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  only if the key has a password (optional)
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: apps/ui/package-lock.json
+
+      # rust-toolchain.toml pins stable MSVC; rustup installs it on first use.
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install UI dependencies
+        run: npm ci
+        working-directory: apps/ui
+
+      - name: Tests
+        run: cargo test --workspace
+
+      - name: Build the service sidecar
+        run: node apps/ui/scripts/prepare-sidecar.mjs
+
+      - name: Build, sign and publish
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: apps/ui
+          args: --config src-tauri/tauri.bundle.conf.json
+          tagName: v__VERSION__
+          releaseName: Aegide v__VERSION__
+          releaseBody: Installeur Windows (NSIS). Les installations existantes se mettent à jour depuis « Vérifier les mises à jour ».
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true

@@ -13,7 +13,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 /// Junctions/symlinks (loops, double counting) and cloud placeholders (reading one
 /// downloads it): never followed or read.
-const SKIP_ATTRS: u32 = FILE_ATTRIBUTE_REPARSE_POINT
+pub const SKIP_ATTRS: u32 = FILE_ATTRIBUTE_REPARSE_POINT
     | FILE_ATTRIBUTE_OFFLINE
     | FILE_ATTRIBUTE_RECALL_ON_OPEN
     | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
@@ -30,6 +30,12 @@ fn mtime_of(md: &fs::Metadata) -> i64 {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos() as i64)
+}
+
+/// The file at `path` if it is a regular, local (not cloud placeholder) file.
+pub fn entry_for(path: PathBuf) -> Option<Entry> {
+    let md = fs::symlink_metadata(&path).ok()?;
+    (md.is_file() && md.file_attributes() & SKIP_ATTRS == 0).then(|| Entry { size: md.len(), mtime: mtime_of(&md), path })
 }
 
 /// Depth-first walk yielding regular files. Unreadable directories are skipped silently.
@@ -57,12 +63,10 @@ impl Iterator for Walker<'_> {
                 return None;
             }
             if let Some(path) = self.files.pop() {
-                if let Ok(md) = fs::symlink_metadata(&path) {
-                    if md.is_file() && md.file_attributes() & SKIP_ATTRS == 0 {
-                        return Some(Entry { size: md.len(), mtime: mtime_of(&md), path });
-                    }
+                match entry_for(path) {
+                    Some(e) => return Some(e),
+                    None => continue,
                 }
-                continue;
             }
             match self.current.as_mut().map(Iterator::next) {
                 Some(Some(Ok(de))) => {

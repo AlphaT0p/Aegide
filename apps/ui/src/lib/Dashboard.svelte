@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { asError, rpc, type Target } from './api'
+  import { asError, formatDate, rpc, type GameModeSetting, type Target } from './api'
   import { refresh, service } from './service.svelte'
 
   let busy = $state(false)
@@ -18,6 +18,35 @@
       busy = false
     }
   }
+
+  async function setGameMode(mode: GameModeSetting) {
+    notice = ''
+    try {
+      await rpc('set_game_mode', { mode })
+      await refresh()
+    } catch (e) {
+      notice = asError(e).message
+    }
+  }
+
+  let updating = $state(false)
+  async function updateSignatures() {
+    notice = ''
+    updating = true
+    try {
+      await rpc('update_signatures')
+    } catch (e) {
+      notice = asError(e).message
+    } finally {
+      setTimeout(() => (updating = false), 2000)
+    }
+  }
+
+  const gameModes: { mode: GameModeSetting; label: string }[] = [
+    { mode: 'auto', label: 'Auto' },
+    { mode: 'on', label: 'Forcé' },
+    { mode: 'off', label: 'Jamais' },
+  ]
 
   const clock = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
 
@@ -86,6 +115,17 @@
         {look.title}
       </h1>
       <p class="mt-1 font-mono text-sm text-muted tabular-nums">{look.sub}</p>
+      {#if service.status?.state === 'active' && !service.status.emergency_off}
+        <p class="mt-1 text-xs text-safe">Temps réel : fichiers et processus surveillés</p>
+      {/if}
+      {#if service.status?.game_mode.active}
+        <p
+          class="mt-3 inline-flex items-center gap-2 rounded-full border border-pause/60 bg-pause/10 px-3 py-1 text-xs font-semibold tracking-[0.25em] text-pause shadow-[0_0_16px_-6px_var(--color-pause)]"
+        >
+          MODE JEU
+          <span class="font-normal tracking-normal text-muted">{service.status.game_mode.reason}</span>
+        </p>
+      {/if}
     </div>
   </section>
 
@@ -121,6 +161,51 @@
       </button>
     {/each}
   </section>
+
+  {#if service.status}
+    {@const st = service.status}
+    <section class="grid grid-cols-2 gap-3 text-xs">
+      <div class="rounded-xl border border-edge bg-surface p-3">
+        <p class="text-muted">Mode Jeu</p>
+        <div class="mt-2 flex gap-1" role="group" aria-label="Mode Jeu">
+          {#each gameModes as g (g.mode)}
+            <button
+              type="button"
+              aria-pressed={st.game_mode.setting === g.mode}
+              onclick={() => setGameMode(g.mode)}
+              class="flex-1 rounded-md border border-edge px-2 py-1 transition hover:border-pause hover:text-pause focus-visible:outline-2 focus-visible:outline-pause aria-pressed:border-pause aria-pressed:bg-pause/10 aria-pressed:text-pause"
+            >
+              {g.label}
+            </button>
+          {/each}
+        </div>
+      </div>
+      <div class="rounded-xl border border-edge bg-surface p-3">
+        <div class="flex items-center justify-between">
+          <p class="text-muted">Signatures</p>
+          <button
+            type="button"
+            disabled={!st.feed_configured || st.signatures_updating || updating}
+            onclick={updateSignatures}
+            class="rounded-md border border-edge px-2 py-0.5 transition enabled:hover:border-active enabled:hover:text-active focus-visible:outline-2 focus-visible:outline-active disabled:opacity-40"
+          >
+            {st.signatures_updating || updating ? 'Mise à jour…' : 'Mettre à jour'}
+          </button>
+        </div>
+        <p class="mt-1 font-mono text-sm tabular-nums">{st.signatures.toLocaleString('fr-FR')}</p>
+        <p class="text-[11px] text-muted">
+          {#if !st.feed_configured}
+            Flux MalwareBazaar : clé abuse.ch à configurer
+          {:else if st.signatures_updated_at}
+            Mises à jour le {formatDate(st.signatures_updated_at)}
+          {:else}
+            Jamais mises à jour
+          {/if}
+        </p>
+        {#if st.feed_error}<p class="text-[11px] text-off">{st.feed_error}</p>{/if}
+      </div>
+    </section>
+  {/if}
 
   <footer class="min-h-10 text-center text-xs">
     {#if notice}

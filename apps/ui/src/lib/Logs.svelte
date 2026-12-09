@@ -47,6 +47,12 @@
     scan_finished: ['Scan', 'text-safe border-safe/40'],
     state_changed: ['Protection', 'text-pause border-pause/40'],
     service_started: ['Service', 'text-muted border-edge'],
+    realtime_started: ['Temps réel', 'text-safe border-safe/40'],
+    process_blocked: ['Processus', 'text-off border-off/40'],
+    game_mode: ['Mode Jeu', 'text-pause border-pause/40'],
+    signatures_updated: ['Signatures', 'text-active border-active/40'],
+    signatures_update_failed: ['Signatures', 'text-off border-off/40'],
+    feed_key_changed: ['Signatures', 'text-muted border-edge'],
   }
   const badge = (k: string) => kinds[k] ?? [k, 'text-muted border-edge']
 </script>

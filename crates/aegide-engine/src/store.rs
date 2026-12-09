@@ -1,4 +1,4 @@
-//! SQLite storage: verdict cache, quarantine index, allowlist and event log.
+//! SQLite storage: hash cache, quarantine index, allowlist, event log, settings.
 
 use aegide_ipc::{LogEntry, QuarantineItem};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -8,9 +8,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
-CREATE TABLE IF NOT EXISTS verdict_cache (
-    path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, sig_version INTEGER NOT NULL
+DROP TABLE IF EXISTS verdict_cache;
+CREATE TABLE IF NOT EXISTS hash_cache (
+    path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, sha256 BLOB NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS quarantine (
     id TEXT PRIMARY KEY, original_path TEXT NOT NULL, sha256 TEXT NOT NULL,
     threat TEXT NOT NULL, size INTEGER NOT NULL, quarantined_at INTEGER NOT NULL
@@ -32,8 +34,9 @@ pub struct Store {
     conn: Mutex<Connection>,
 }
 
-/// One clean file for the verdict cache: (path, size, mtime).
-pub type CacheRow = (String, i64, i64);
+/// A hashed file: (path, size, mtime, sha256). Unchanged files are never re-read;
+/// their hash is simply looked up again in the current signature database.
+pub type CacheRow = (String, i64, i64, [u8; 32]);
 
 impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
@@ -47,31 +50,42 @@ impl Store {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn is_clean(&self, path: &str, size: i64, mtime: i64, sig_version: i64) -> bool {
+    pub fn cached_hash(&self, path: &str, size: i64, mtime: i64) -> Option<[u8; 32]> {
         self.db()
             .query_row(
-                "SELECT 1 FROM verdict_cache WHERE path = ?1 AND size = ?2 AND mtime = ?3 AND sig_version = ?4",
-                params![path, size, mtime, sig_version],
-                |_| Ok(()),
+                "SELECT sha256 FROM hash_cache WHERE path = ?1 AND size = ?2 AND mtime = ?3",
+                params![path, size, mtime],
+                |r| r.get::<_, [u8; 32]>(0),
             )
             .optional()
             .ok()
             .flatten()
-            .is_some()
     }
 
-    pub fn mark_clean(&self, rows: &[CacheRow], sig_version: i64) -> rusqlite::Result<()> {
+    pub fn cache_hashes(&self, rows: &[CacheRow]) -> rusqlite::Result<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO verdict_cache (path, size, mtime, sig_version) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT OR REPLACE INTO hash_cache (path, size, mtime, sha256) VALUES (?1, ?2, ?3, ?4)",
             )?;
-            for (path, size, mtime) in rows {
-                stmt.execute(params![path, size, mtime, sig_version])?;
+            for (path, size, mtime, hash) in rows {
+                stmt.execute(params![path, size, mtime, hash])?;
             }
         }
         tx.commit()
+    }
+
+    pub fn meta(&self, key: &str) -> Option<String> {
+        self.db().query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    pub fn set_meta(&self, key: &str, value: Option<&str>) -> rusqlite::Result<()> {
+        match value {
+            Some(v) => self.db().execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [key, v])?,
+            None => self.db().execute("DELETE FROM meta WHERE key = ?1", [key])?,
+        };
+        Ok(())
     }
 
     pub fn add_event(&self, kind: &str, message: &str, path: Option<&str>) {
@@ -86,9 +100,16 @@ impl Store {
     pub fn events(&self, limit: u32) -> rusqlite::Result<Vec<LogEntry>> {
         let db = self.db();
         let mut stmt = db.prepare("SELECT id, ts, kind, message, path FROM events ORDER BY id DESC LIMIT ?1")?;
-        let rows = stmt.query_map([limit], |r| {
-            Ok(LogEntry { id: r.get(0)?, ts: r.get(1)?, kind: r.get(2)?, message: r.get(3)?, path: r.get(4)? })
-        })?;
+        let rows = stmt.query_map([limit], row_to_event)?;
+        rows.collect()
+    }
+
+    /// Events newer than `after_id`, oldest first.
+    pub fn events_after(&self, after_id: i64, limit: u32) -> rusqlite::Result<Vec<LogEntry>> {
+        let db = self.db();
+        let mut stmt =
+            db.prepare("SELECT id, ts, kind, message, path FROM events WHERE id > ?1 ORDER BY id LIMIT ?2")?;
+        let rows = stmt.query_map(params![after_id, limit], row_to_event)?;
         rows.collect()
     }
 
@@ -140,6 +161,10 @@ impl Store {
             .flatten()
             .is_some()
     }
+}
+
+fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<LogEntry> {
+    Ok(LogEntry { id: r.get(0)?, ts: r.get(1)?, kind: r.get(2)?, message: r.get(3)?, path: r.get(4)? })
 }
 
 fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<QuarantineItem> {

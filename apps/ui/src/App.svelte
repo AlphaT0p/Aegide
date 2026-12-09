@@ -25,7 +25,7 @@
     try {
       const u = await check()
       if (!u) {
-        update = { busy: false, msg: 'Aegide est à jour' }
+        update = { busy: false, msg: `Déjà à jour (v${appVersion})` }
         return
       }
       const ok = await ask(`La version ${u.version} est disponible. La télécharger et l'installer maintenant ?`, {
@@ -40,8 +40,12 @@
       await u.downloadAndInstall()
       await relaunch()
     } catch (e) {
-      console.error(e)
-      update = { busy: false, msg: 'Vérification impossible' }
+      // tauri-plugin-updater: HTTP 404 on latest.json gives ReleaseNotFound
+      // ("Could not fetch a valid release JSON"); other errors are network/TLS/signature.
+      const text = String(e)
+      update = text.includes('valid release JSON')
+        ? { busy: false, msg: 'Aucune release publiée pour le moment' }
+        : { busy: false, msg: `Erreur réseau : ${text}` }
     }
   }
 
@@ -70,6 +74,9 @@
       <span class="size-2 rounded-full {dot} shadow-[0_0_8px_currentColor]"></span>
       <span class="text-sm font-semibold tracking-[0.35em]">AEGIDE</span>
     </div>
+    {#if service.status?.game_mode.active}
+      <p class="-mt-4 mb-4 px-2 text-[10px] font-semibold tracking-[0.3em] text-pause">MODE JEU</p>
+    {/if}
 
     {#each nav as item (item.id)}
       <button

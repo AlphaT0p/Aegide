@@ -97,7 +97,7 @@
       <div class="flex items-center justify-between">
         <h3 class="text-sm font-semibold">
           Scan {scanLabel(scan.kind)}
-          {scan.running ? 'en cours' : outcomeText[scan.outcome ?? 'completed']}
+          {scan.suspended ? 'en pause (Mode Jeu)' : scan.running ? 'en cours' : outcomeText[scan.outcome ?? 'completed']}
         </h3>
         {#if running}
           <button
