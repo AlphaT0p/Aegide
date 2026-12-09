@@ -15,6 +15,7 @@ export type Status = {
   feed_configured: boolean
   feed_error: string | null
   game_mode: { active: boolean; setting: GameModeSetting; reason: string | null }
+  yara_rules: number
 }
 export type Target = { state: 'active' } | { state: 'paused'; minutes: number } | { state: 'disabled' }
 export type ScanKind = { kind: 'quick' } | { kind: 'full' } | { kind: 'custom'; path: string }
@@ -49,6 +50,19 @@ export type QuarantineItem = {
   quarantined_at: number
 }
 export type AllowlistItem = { sha256: string; path: string | null; threat: string | null; added_at: number }
+export type BehaviorReason = { rule: string; points: number; evidence: string }
+export type BehaviorAlert = {
+  id: number
+  ts: number
+  pid: number
+  name: string
+  path: string | null
+  command_line: string | null
+  chain: string[]
+  score: number
+  critical: boolean
+  reasons: BehaviorReason[]
+}
 export type LogEntry = { id: number; ts: number; kind: string; message: string; path: string | null }
 export type UiError = { code: string; message: string }
 

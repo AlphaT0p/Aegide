@@ -7,6 +7,7 @@
 //! aegide-service --uninstall         stop + remove the Windows service (admin)
 //! Other commands talk to the running service: see USAGE.
 
+mod behavior;
 mod controller;
 mod feed;
 mod game;
@@ -71,6 +72,7 @@ pub fn full_status(core: &Core) -> Status {
         feed_configured: core.engine.setting(feed::KEY_SETTING).is_some(),
         feed_error: core.feed.error(),
         game_mode: core.game.status(),
+        yara_rules: core.engine.yara_rule_count(),
         ..core.ctrl.status()
     }
 }
@@ -99,6 +101,7 @@ Usage : aegide-service <commande>
     --quarantine              liste les fichiers isolés
     --restore <id>            restaure un fichier (administrateur)
     --delete <id>             supprime définitivement un fichier (administrateur)
+    --behavior                dernières alertes comportementales (score de risque)
     --allowlist               liste les hashs de confiance (fichiers restaurés)
     --unallow <sha256>        retire un hash de la liste de confiance (administrateur)
   Journaux
@@ -134,6 +137,7 @@ fn main() -> ExitCode {
             .map(|i| println!("Restauré : {}", i.original_path)),
         ["--delete", id] => rpc::<QuarantineItem>(Call::DeleteQuarantine { id: id.to_string() })
             .map(|i| println!("Supprimé définitivement : {} ({})", i.original_path, i.threat)),
+        ["--behavior"] => rpc::<Vec<aegide_ipc::BehaviorAlert>>(Call::ListBehaviorAlerts { limit: 20 }).map(|v| print_alerts(&v)),
         ["--allowlist"] => rpc::<Vec<aegide_ipc::AllowlistItem>>(Call::ListAllowlist).map(|v| print_allowlist(&v)),
         ["--unallow", sha] => rpc::<aegide_ipc::AllowlistItem>(Call::RemoveAllowlist { sha256: sha.to_string() })
             .map(|i| println!("Retiré de la liste de confiance : {}", i.path.as_deref().unwrap_or(&i.sha256))),
@@ -210,6 +214,7 @@ fn print_status(s: &Status) {
     }
     let updated = s.signatures_updated_at.map_or("jamais".into(), aegide_engine::iso8601);
     println!("Signatures : {} (flux MalwareBazaar : {updated}{})", s.signatures, if s.signatures_updating { ", en cours" } else { "" });
+    println!("Règles YARA-X : {}", s.yara_rules);
     if !s.feed_configured {
         println!("  Clé abuse.ch absente : aegide-service --set-feed-key <clé>");
     }
@@ -248,6 +253,19 @@ fn print_quarantine(items: &[QuarantineItem]) {
     }
     for i in items {
         println!("{}  {}  {} octets  {}", i.id, i.threat, i.size, i.original_path);
+    }
+}
+
+fn print_alerts(alerts: &[aegide_ipc::BehaviorAlert]) {
+    if alerts.is_empty() {
+        println!("Aucune alerte comportementale.");
+    }
+    for a in alerts {
+        let level = if a.critical { "CRITIQUE" } else { "suspect" };
+        println!("{}  {level} {}/100  PID {}  {}", aegide_engine::iso8601(a.ts), a.score, a.pid, a.chain.join(" → "));
+        for r in &a.reasons {
+            println!("    +{:<3} {:<18} {}", r.points, r.rule, r.evidence);
+        }
     }
 }
 

@@ -78,6 +78,7 @@ impl Controller {
             feed_configured: false,
             feed_error: None,
             game_mode: Default::default(),
+            yara_rules: 0,
         }
     }
 

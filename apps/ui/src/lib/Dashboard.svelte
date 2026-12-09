@@ -196,6 +196,7 @@
           </button>
         </div>
         <p class="mt-1 font-mono text-sm tabular-nums">{formatNumber(st.signatures)}</p>
+        <p class="text-[11px] text-active">{t('yara_rules', { n: formatNumber(st.yara_rules) })}</p>
         <p class="text-[11px] text-muted">
           {#if !st.feed_configured}
             {t('feed_missing_key')}

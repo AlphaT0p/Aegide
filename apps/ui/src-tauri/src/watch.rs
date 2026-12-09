@@ -1,6 +1,7 @@
 //! Tray-side background loop (runs even when the window is closed):
 //! - tells the service when a fullscreen app runs (only this session can see it);
-//! - turns new threat events into Windows notifications, held back during game mode.
+//! - turns new threat and critical behavior events into Windows notifications, held back
+//!   during game mode.
 
 use aegide_ipc::{Call, LogEntry, Status};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,6 +76,8 @@ fn run() {
                 "quarantine_failed" => toast(tr("Menace NON isolée", "Threat NOT isolated"), &body(&e)),
                 "quarantined" if gaming => held.push(e),
                 "quarantined" => toast(tr("Menace neutralisée", "Threat neutralized"), &body(&e)),
+                "behavior_critical" if gaming => held.push(e),
+                "behavior_critical" => toast(tr("Comportement dangereux détecté", "Dangerous behavior detected"), &body(&e)),
                 _ => {}
             }
         }
@@ -82,8 +85,8 @@ fn run() {
             let n = held.len();
             let text = match n {
                 1 => body(&held[0]),
-                _ if FRENCH.load(Ordering::Relaxed) => format!("{n} menaces mises en quarantaine pendant la partie."),
-                _ => format!("{n} threats quarantined while you were playing."),
+                _ if FRENCH.load(Ordering::Relaxed) => format!("{n} alertes (menaces ou comportements) pendant la partie."),
+                _ => format!("{n} alerts (threats or behaviors) while you were playing."),
             };
             toast(tr("Aegide : pendant votre partie", "Aegide: while you were playing"), &text);
             held.clear();

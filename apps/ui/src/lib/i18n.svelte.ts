@@ -125,6 +125,27 @@ const en = {
   ev_game_mode: 'Game Mode',
   ev_signatures: 'Signatures',
   ev_allowlist_removed: 'Trusted list',
+  // behavior
+  nav_behavior: 'Behavior',
+  behavior_title: 'Behavior',
+  behavior_sub: 'Processes scored by the behavior engine (0 to 100)',
+  behavior_empty: 'No suspicious behavior detected.',
+  behavior_legend: 'From 40: logged and deep-scanned with YARA-X. From 70: critical alert and notification.',
+  level_critical: 'Critical',
+  level_suspect: 'Suspect',
+  score_label: 'Risk score',
+  pid: 'PID {n}',
+  command_line: 'Command line',
+  rule_suspicious_parent: 'Suspicious parent → child chain',
+  rule_encoded_command: 'Encoded PowerShell command',
+  rule_hidden_window: 'Hidden PowerShell window',
+  rule_download_cradle: 'Downloads and runs code',
+  rule_temp_execution: 'Runs a file from a temporary folder',
+  rule_system_sabotage: 'System sabotage attempt',
+  rule_persistence: 'Suspicious persistence',
+  yara_rules: '{n} YARA-X rules',
+  ev_behavior: 'Behavior',
+  ev_yara: 'YARA-X',
   // errors by code (the service's own message is used otherwise)
   err_offline: 'The Aegide service is not running.',
   err_admin_required: 'This action needs administrator rights.',
@@ -252,6 +273,26 @@ const fr: Record<Key, string> = {
   ev_game_mode: 'Mode Jeu',
   ev_signatures: 'Signatures',
   ev_allowlist_removed: 'Confiance',
+  nav_behavior: 'Comportement',
+  behavior_title: 'Comportement',
+  behavior_sub: 'Processus évalués par le moteur comportemental (0 à 100)',
+  behavior_empty: 'Aucun comportement suspect détecté.',
+  behavior_legend: "À partir de 40 : journalisé et analysé en profondeur avec YARA-X. À partir de 70 : alerte critique et notification.",
+  level_critical: 'Critique',
+  level_suspect: 'Suspect',
+  score_label: 'Score de risque',
+  pid: 'PID {n}',
+  command_line: 'Ligne de commande',
+  rule_suspicious_parent: 'Enchaînement parent → enfant suspect',
+  rule_encoded_command: 'Commande PowerShell encodée',
+  rule_hidden_window: 'Fenêtre PowerShell masquée',
+  rule_download_cradle: 'Télécharge et exécute du code',
+  rule_temp_execution: 'Exécute un fichier depuis un dossier temporaire',
+  rule_system_sabotage: 'Tentative de sabotage système',
+  rule_persistence: 'Persistance suspecte',
+  yara_rules: '{n} règles YARA-X',
+  ev_behavior: 'Comportement',
+  ev_yara: 'YARA-X',
   err_offline: "Le service Aegide n'est pas démarré.",
   err_admin_required: 'Cette action nécessite les droits administrateur.',
   err_elevation_cancelled: "Autorisation administrateur refusée : rien n'a changé.",
@@ -298,6 +339,12 @@ const errorKeys: Record<string, Key> = {
   emergency_off: 'err_emergency_off',
   scan_running: 'err_scan_running',
   protection_disabled: 'err_protection_disabled',
+}
+
+/** Label of a behavior rule id; unknown ids (newer service) are shown as is. */
+export function ruleLabel(rule: string): string {
+  const key = `rule_${rule}`
+  return key in en ? t(key as Key) : rule
 }
 
 /** Error text in the UI language for known codes; the service's message otherwise. */

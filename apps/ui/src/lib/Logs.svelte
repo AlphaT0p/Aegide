@@ -56,6 +56,10 @@
     signatures_update_failed: ['ev_signatures', 'text-off border-off/40'],
     feed_key_changed: ['ev_signatures', 'text-muted border-edge'],
     allowlist_removed: ['ev_allowlist_removed', 'text-pause border-pause/40'],
+    behavior_suspect: ['ev_behavior', 'text-pause border-pause/40'],
+    behavior_critical: ['ev_behavior', 'text-off border-off/40'],
+    yara_reloaded: ['ev_yara', 'text-active border-active/40'],
+    yara_rule_error: ['ev_yara', 'text-off border-off/40'],
   } as const
   const badge = (k: string): [string, string] =>
     k in kinds ? [t(kinds[k as keyof typeof kinds][0]), kinds[k as keyof typeof kinds][1]] : [k, 'text-muted border-edge']

@@ -1,4 +1,5 @@
-//! Aegide scan engine: signatures, verdict cache, encrypted quarantine, event log.
+//! Aegide scan engine: SHA-256 signatures, YARA-X rules, hash cache, encrypted quarantine,
+//! allowlist, event log and behavior alerts.
 
 /// File enumeration (scan roots, directory walker) and streaming SHA-256.
 pub mod scan;
@@ -8,8 +9,10 @@ mod store;
 mod vault;
 /// Thin Win32 helpers: priorities, EcoQoS, DPAPI, directory ACL.
 pub mod win;
+/// YARA-X rule sets: built-in and custom rules, compiled and hot-reloaded.
+pub mod yara;
 
-use aegide_ipc::{AllowlistItem, ExportFormat, LogEntry, QuarantineItem, ScanKind, ScanOutcome, ScanStatus, Threat};
+use aegide_ipc::{AllowlistItem, BehaviorAlert, ExportFormat, LogEntry, QuarantineItem, ScanKind, ScanOutcome, ScanStatus, Threat};
 use rayon::iter::{ParallelBridge, ParallelIterator};
 use scan::{Entry, Walker};
 use sigdb::{Hash, SigDb};
@@ -102,6 +105,8 @@ pub struct Engine {
     /// Game mode: running scans wait between files.
     suspended: AtomicBool,
     pending_hashes: Mutex<Vec<CacheRow>>,
+    /// Swapped whole on reload, like the signatures.
+    yara: RwLock<Arc<yara::RuleSet>>,
 }
 
 const SIG_FILE_KEY: &str = "sig_file";
@@ -118,6 +123,9 @@ impl Engine {
         }
         let qdir = data_dir.join("quarantine");
         fs::create_dir_all(&qdir)?;
+        // Custom YARA rules: inside the data directory, so only administrators can add some.
+        fs::create_dir_all(data_dir.join("rules"))?;
+        let (rules, rule_errors) = yara::RuleSet::compile(&data_dir.join("rules"));
         let store = Store::open(&data_dir.join("aegide.db"))?;
         let sig_name = store.meta(SIG_FILE_KEY).unwrap_or_else(|| "signatures.bin".into());
         let sig_path = data_dir.join(&sig_name);
@@ -141,7 +149,11 @@ impl Engine {
             cancel: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
             pending_hashes: Mutex::new(Vec::new()),
+            yara: RwLock::new(Arc::new(rules)),
         });
+        for e in rule_errors {
+            engine.log("yara_rule_error", &format!("Règle YARA ignorée : {e}"), None);
+        }
         // Built-in signatures added by a newer version of Aegide.
         engine.merge_signatures(sigdb::parse_source(sigdb::DEFAULT_SOURCE).map_err(EngineError::Failed)?)?;
         Ok(engine)
@@ -149,6 +161,33 @@ impl Engine {
 
     fn sigs(&self) -> Arc<SigDb> {
         self.sigs.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn yara(&self) -> Arc<yara::RuleSet> {
+        self.yara.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Number of compiled YARA-X rules (built-in and custom).
+    pub fn yara_rule_count(&self) -> u64 {
+        self.yara().len() as u64
+    }
+
+    /// Recompiles the YARA rules if a file of `<data dir>\rules` was added, changed or
+    /// removed. Scans in progress keep the old rules until their next file. Returns true
+    /// if the rules were reloaded.
+    pub fn reload_rules_if_changed(&self) -> bool {
+        let dir = self.data_dir.join("rules");
+        if yara::fingerprint(&dir) == self.yara().generation {
+            return false;
+        }
+        let (rules, errors) = yara::RuleSet::compile(&dir);
+        let count = rules.len();
+        *self.yara.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(rules);
+        for e in &errors {
+            self.log("yara_rule_error", &format!("Règle YARA ignorée : {e}"), None);
+        }
+        self.log("yara_reloaded", &format!("Règles YARA-X rechargées : {count} règle(s), {} erreur(s)", errors.len()), None);
+        true
     }
 
     /// Number of hashes in the loaded signature database.
@@ -372,25 +411,73 @@ impl Engine {
         if e.size > MAX_FILE_SIZE {
             return Verdict::Skipped;
         }
+        let rules = self.yara();
+        let wants_yara = e.size <= yara::MAX_SIZE;
         // shortcut: cache key is (path, size, mtime); a timestomped edit keeping both
         // reuses the old hash. Add the NTFS ChangeTime to the key later.
-        let (hash, cached) = match self.store.cached_hash(path, e.size as i64, e.mtime) {
-            Some(h) => (h, true),
-            None => match scan::sha256_file(&e.path) {
-                Ok(h) => {
-                    self.queue_hash((path.to_string(), e.size as i64, e.mtime, h));
-                    (h, false)
-                }
+        let cached = self.store.cached_hash(path, e.size as i64, e.mtime);
+        let from_cache = cached.is_some();
+        let old_gen = cached.map_or(0, |c| c.1);
+        // Small files are read once, for both the hash and the rules.
+        let data = if wants_yara && old_gen != rules.generation {
+            match fs::read(&e.path) {
+                Ok(d) => Some(d),
+                Err(_) => return Verdict::Unreadable,
+            }
+        } else {
+            None
+        };
+        let hash = match (cached, &data) {
+            (Some((h, _)), _) => h,
+            (None, Some(d)) => sigdb::sha256(d),
+            (None, None) => match scan::sha256_file(&e.path) {
+                Ok(h) => h,
                 Err(_) => return Verdict::Unreadable,
             },
         };
-        if let Some(name) = self.sigs().lookup(&hash) {
-            let hex = sigdb::to_hex(&hash);
-            if !self.store.is_allowed(&hex) {
-                return Verdict::Malicious { name: name.to_string(), sha256: hex };
+        // SHA-256 signatures first; YARA only for files no signature matched.
+        let mut found = self.sigs().lookup(&hash).map(str::to_string);
+        let mut new_gen = old_gen;
+        if let Some(d) = &data {
+            if found.is_none() {
+                found = rules.scan(d);
+            }
+            // A YARA hit is matched again on every scan, so it still shows once the
+            // file leaves the allowlist; a signature hit is rechecked from the hash anyway.
+            if found.is_none() || self.sigs().lookup(&hash).is_some() {
+                new_gen = rules.generation;
             }
         }
-        if cached { Verdict::Cached } else { Verdict::Clean }
+        if !from_cache || new_gen != old_gen {
+            self.queue_hash((path.to_string(), e.size as i64, e.mtime, hash, new_gen));
+        }
+        if let Some(name) = found {
+            let hex = sigdb::to_hex(&hash);
+            if !self.store.is_allowed(&hex) {
+                return Verdict::Malicious { name, sha256: hex };
+            }
+        }
+        if from_cache && data.is_none() { Verdict::Cached } else { Verdict::Clean }
+    }
+
+    /// Deep check of one file, for suspicious processes: no cache, signatures and YARA rules
+    /// on files up to `MAX_FILE_SIZE`. Does not quarantine.
+    pub fn deep_check(&self, path: &Path) -> Verdict {
+        let Some(e) = scan::entry_for(path.to_path_buf()) else { return Verdict::Skipped };
+        if e.size == 0 {
+            return Verdict::Clean;
+        }
+        if e.size > MAX_FILE_SIZE {
+            return Verdict::Skipped;
+        }
+        let Ok(data) = fs::read(path) else { return Verdict::Unreadable };
+        let hash = sigdb::sha256(&data);
+        let found = self.sigs().lookup(&hash).map(str::to_string).or_else(|| self.yara().scan(&data));
+        let hex = sigdb::to_hex(&hash);
+        match found {
+            Some(name) if !self.store.is_allowed(&hex) => Verdict::Malicious { name, sha256: hex },
+            _ => Verdict::Clean,
+        }
     }
 
     /// Logs a detection and moves the file to quarantine. `origin` is shown in the log (French UI text: "scan", "temps réel", "processus").
@@ -514,6 +601,19 @@ impl Engine {
         let label = item.threat.as_deref().unwrap_or("?");
         self.log("allowlist_removed", &format!("Retiré de la liste de confiance : {label}"), item.path.as_deref());
         Ok(item)
+    }
+
+    // ---------- behavior alerts ----------
+
+    /// Stores a behavior alert and returns it with its id.
+    pub fn record_alert(&self, mut alert: BehaviorAlert) -> Result<BehaviorAlert> {
+        alert.id = self.store.add_alert(&alert)?;
+        Ok(alert)
+    }
+
+    /// Most recent behavior alerts first.
+    pub fn behavior_alerts(&self, limit: u32) -> Result<Vec<BehaviorAlert>> {
+        Ok(self.store.alerts(limit.min(1000))?)
     }
 
     // ---------- logs ----------
@@ -702,6 +802,49 @@ mod tests {
         let sig_files = fs::read_dir(&data).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("signatures")).count();
         assert_eq!(sig_files, 1);
         assert_eq!(engine.logs(10, Some(i64::MAX)).unwrap().len(), 0);
+        drop(engine);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn yara_pipeline_hot_reload_and_alerts() {
+        let root = temp_dir("yara");
+        let data = root.join("data");
+        let test_file = root.join("yara-test.txt");
+        let marker = ["AEGIDE", "YARA", "TEST", "FILE"].join("-");
+        fs::write(&test_file, format!("{marker} harmless")).unwrap();
+        let engine = Engine::open(&data, false).unwrap();
+        assert!(engine.yara_rule_count() >= 6);
+        let v = engine.check_path(&test_file);
+        assert!(matches!(&v, Verdict::Malicious { name, .. } if name == "YARA.Aegide_Yara_Test"), "{v:?}");
+        assert!(matches!(engine.deep_check(&test_file), Verdict::Malicious { .. }));
+
+        // A clean file is pattern-matched once, then served from the cache...
+        let other = root.join("other.txt");
+        fs::write(&other, "zz-hot-reload-zz").unwrap();
+        assert_eq!(engine.check_path(&other), Verdict::Clean);
+        assert_eq!(engine.check_path(&other), Verdict::Cached);
+        assert!(!engine.reload_rules_if_changed());
+        // ...until a custom rule is dropped in: reloaded without restart, file matched again.
+        fs::write(data.join("rules").join("mine.yar"), "rule Hot { strings: $a = \"zz-hot-reload-zz\" condition: $a }").unwrap();
+        assert!(engine.reload_rules_if_changed());
+        assert!(matches!(engine.check_path(&other), Verdict::Malicious { name, .. } if name == "YARA.Hot"));
+
+        let alert = BehaviorAlert {
+            id: 0,
+            ts: 5,
+            pid: 42,
+            name: "powershell.exe".into(),
+            path: None,
+            command_line: Some("powershell -enc x".into()),
+            chain: vec!["winword.exe".into(), "powershell.exe".into()],
+            score: 90,
+            critical: true,
+            reasons: vec![aegide_ipc::BehaviorReason { rule: "encoded_command".into(), points: 50, evidence: "-enc".into() }],
+        };
+        let stored = engine.record_alert(alert).unwrap();
+        assert!(stored.id > 0);
+        assert_eq!(engine.behavior_alerts(10).unwrap(), vec![stored]);
         drop(engine);
         let _ = fs::remove_dir_all(&root);
     }

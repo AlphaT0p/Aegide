@@ -141,6 +141,8 @@ pub enum Call {
     /// Hashes trusted after a restore: never reported again.
     ListAllowlist,
     RemoveAllowlist { sha256: String },
+    /// Behavior alerts (risk score 40 and above), most recent first.
+    ListBehaviorAlerts { limit: u32 },
 }
 
 impl Call {
@@ -184,6 +186,9 @@ pub struct Status {
     /// Last feed failure, cleared on success.
     pub feed_error: Option<String>,
     pub game_mode: GameModeStatus,
+    /// Compiled YARA-X rules (built-in and custom).
+    #[serde(default)]
+    pub yara_rules: u64,
 }
 
 /// How a scan ended.
@@ -247,6 +252,37 @@ pub struct AllowlistItem {
     pub path: Option<String>,
     pub threat: Option<String>,
     pub added_at: i64,
+}
+
+/// One behavior rule that fired, with what triggered it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BehaviorReason {
+    /// Stable rule id (translated by the UI): `suspicious_parent`, `encoded_command`,
+    /// `hidden_window`, `download_cradle`, `temp_execution`, `system_sabotage`, `persistence`.
+    pub rule: String,
+    pub points: u8,
+    /// The exact evidence: process chain or command line fragment.
+    pub evidence: String,
+}
+
+/// A process whose behavior scored 40 or more (70 and more is critical).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BehaviorAlert {
+    /// Set by the service when stored.
+    #[serde(default)]
+    pub id: i64,
+    pub ts: i64,
+    pub pid: u32,
+    pub name: String,
+    pub path: Option<String>,
+    /// Truncated to 1024 characters.
+    pub command_line: Option<String>,
+    /// Executable names from the oldest known ancestor down to this process.
+    pub chain: Vec<String>,
+    /// 0 to 100.
+    pub score: u8,
+    pub critical: bool,
+    pub reasons: Vec<BehaviorReason>,
 }
 
 /// One event of the log.
@@ -398,6 +434,7 @@ mod tests {
             Call::SetGameMode { mode: GameModeSetting::Auto },
             json!({"method":"set_game_mode","params":{"mode":"auto"}}),
         );
+        roundtrip(Call::ListBehaviorAlerts { limit: 50 }, json!({"method":"list_behavior_alerts","params":{"limit":50}}));
         // Phase 1 clients send no after_id.
         let old: Request = serde_json::from_value(json!({"id":1,"method":"get_logs","params":{"limit":5}})).unwrap();
         assert_eq!(old.call, Call::GetLogs { limit: 5, after_id: None });
@@ -432,6 +469,7 @@ mod tests {
         assert!(Call::SetFeedKey { key: "k".into() }.requires_admin());
         assert!(Call::RemoveAllowlist { sha256: "ab".into() }.requires_admin());
         assert!(!Call::ListAllowlist.requires_admin());
+        assert!(!Call::ListBehaviorAlerts { limit: 10 }.requires_admin());
         assert!(!Call::SetGameMode { mode: GameModeSetting::On }.requires_admin());
         assert!(!Call::ReportFullscreen { active: true }.requires_admin());
     }

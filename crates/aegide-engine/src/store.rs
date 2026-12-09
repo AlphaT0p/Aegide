@@ -1,6 +1,6 @@
 //! SQLite storage: hash cache, quarantine index, allowlist, event log, settings.
 
-use aegide_ipc::{AllowlistItem, LogEntry, QuarantineItem};
+use aegide_ipc::{AllowlistItem, BehaviorAlert, LogEntry, QuarantineItem};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -18,6 +18,9 @@ CREATE TABLE IF NOT EXISTS quarantine (
     threat TEXT NOT NULL, size INTEGER NOT NULL, quarantined_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS allowlist (sha256 TEXT PRIMARY KEY, added_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS behavior_alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, alert TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
     kind TEXT NOT NULL, message TEXT NOT NULL, path TEXT
@@ -36,9 +39,13 @@ pub struct Store {
     conn: Mutex<Connection>,
 }
 
-/// A hashed file: (path, size, mtime, sha256). Unchanged files are never re-read;
-/// their hash is simply looked up again in the current signature database.
-pub type CacheRow = (String, i64, i64, [u8; 32]);
+/// A hashed file: (path, size, mtime, sha256, YARA generation it was found clean with,
+/// 0 if never matched). Unchanged files are never re-read: their hash is looked up again in
+/// the current signature database, and YARA runs again only when the rules changed.
+pub type CacheRow = (String, i64, i64, [u8; 32], i64);
+
+/// Alerts kept in the database; older ones are pruned.
+const MAX_ALERTS: i64 = 1000;
 
 impl Store {
     /// Opens or creates the database and migrates its schema.
@@ -47,6 +54,8 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         // v0.3.1: the allowlist remembers which file was trusted. Fails harmlessly once added.
         let _ = conn.execute_batch("ALTER TABLE allowlist ADD COLUMN path TEXT; ALTER TABLE allowlist ADD COLUMN threat TEXT;");
+        // v0.4: YARA generation per cached file.
+        let _ = conn.execute_batch("ALTER TABLE hash_cache ADD COLUMN yara INTEGER NOT NULL DEFAULT 0;");
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -55,13 +64,13 @@ impl Store {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Hash of an unchanged file (same path, size and modification time).
-    pub fn cached_hash(&self, path: &str, size: i64, mtime: i64) -> Option<[u8; 32]> {
+    /// Hash and YARA generation of an unchanged file (same path, size and modification time).
+    pub fn cached_hash(&self, path: &str, size: i64, mtime: i64) -> Option<([u8; 32], i64)> {
         self.db()
             .query_row(
-                "SELECT sha256 FROM hash_cache WHERE path = ?1 AND size = ?2 AND mtime = ?3",
+                "SELECT sha256, yara FROM hash_cache WHERE path = ?1 AND size = ?2 AND mtime = ?3",
                 params![path, size, mtime],
-                |r| r.get::<_, [u8; 32]>(0),
+                |r| Ok((r.get::<_, [u8; 32]>(0)?, r.get::<_, i64>(1)?)),
             )
             .optional()
             .ok()
@@ -74,10 +83,10 @@ impl Store {
         let tx = db.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO hash_cache (path, size, mtime, sha256) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT OR REPLACE INTO hash_cache (path, size, mtime, sha256, yara) VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
-            for (path, size, mtime, hash) in rows {
-                stmt.execute(params![path, size, mtime, hash])?;
+            for (path, size, mtime, hash, yara) in rows {
+                stmt.execute(params![path, size, mtime, hash, yara])?;
             }
         }
         tx.commit()
@@ -118,6 +127,33 @@ impl Store {
             db.prepare("SELECT id, ts, kind, message, path FROM events WHERE id > ?1 ORDER BY id LIMIT ?2")?;
         let rows = stmt.query_map(params![after_id, limit], row_to_event)?;
         rows.collect()
+    }
+
+    /// Stores a behavior alert (as JSON) and returns its id.
+    pub fn add_alert(&self, alert: &BehaviorAlert) -> rusqlite::Result<i64> {
+        let json = serde_json::to_string(alert).expect("alert serializes");
+        let db = self.db();
+        db.execute("INSERT INTO behavior_alerts (ts, alert) VALUES (?1, ?2)", params![alert.ts, json])?;
+        let id = db.last_insert_rowid();
+        db.execute("DELETE FROM behavior_alerts WHERE id <= ?1", [id - MAX_ALERTS])?;
+        Ok(id)
+    }
+
+    /// Most recent alerts first.
+    pub fn alerts(&self, limit: u32) -> rusqlite::Result<Vec<BehaviorAlert>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT id, alert FROM behavior_alerts ORDER BY id DESC LIMIT ?1")?;
+        let rows = stmt.query_map([limit], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, json) = row?;
+            // A row written by a future version with another shape is skipped, not fatal.
+            if let Ok(mut a) = serde_json::from_str::<BehaviorAlert>(&json) {
+                a.id = id;
+                out.push(a);
+            }
+        }
+        Ok(out)
     }
 
     /// Indexes a file stored in the vault.

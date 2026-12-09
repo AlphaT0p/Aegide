@@ -17,6 +17,13 @@ priority, never interrupts a game, and can always be fully turned off by an admi
 
 - **Real-time protection**: new and modified files in Downloads, Desktop, Temp and startup
   folders are checked within seconds; malicious processes are terminated, then quarantined.
+- **YARA-X static analysis**: built-in rules (encoded or obfuscated PowerShell, shadow copy
+  deletion, Defender tampering) on top of SHA-256 signatures. Drop your own `.yar` files in
+  `C:\ProgramData\Aegide\rules\`: they are compiled and hot-reloaded within 30 seconds.
+- **Behavior engine**: a live process tree (parent, command line, start time) and a risk
+  score from 0 to 100 per new process, with the exact evidence: Office or a browser
+  spawning a shell, encoded or hidden PowerShell, download cradles, execution from Temp,
+  shadow copy deletion, persistence. 40+ is logged and deep-scanned, 70+ raises an alert.
 - **Game Mode**: detects fullscreen apps and known games automatically. Scans pause,
   signature downloads wait, and notifications are held until you stop playing.
 - **EcoQoS and background priority**: the engine runs with Windows' efficiency mode
@@ -62,13 +69,15 @@ Four Rust crates in one Cargo workspace:
                 │  aegide-service  (crates/aegide-service) │
                 │  Windows service (LocalSystem): pipe     │
                 │  server, protection state, real-time     │
-                │  watchers, process monitor, Game Mode,   │
+                │  watchers, process tree and behavior     │
+                │  score, Game Mode,                       │
                 │  MalwareBazaar feed, CLI                 │
                 └───────────────────┬──────────────────────┘
                                     │
                 ┌───────────────────▼──────────────────────┐
                 │  aegide-engine  (crates/aegide-engine)   │
-                │  Signature DB (mmap), scanner, SQLite    │
+                │  Signature DB (mmap), YARA-X rules,      │
+                │  scanner, SQLite                         │
                 │  hash cache and logs, AES-256-GCM vault, │
                 │  allowlist                               │
                 └──────────────────────────────────────────┘
@@ -138,7 +147,7 @@ Aegide uses its built-in signatures only.
 ## Command line
 
 `aegide-service --help` lists every command: `--status`, `--scan quick|full|<path>`,
-`--quarantine`, `--restore <id>`, `--delete <id>`, `--allowlist`, `--unallow <sha256>`,
+`--behavior`, `--quarantine`, `--restore <id>`, `--delete <id>`, `--allowlist`, `--unallow <sha256>`,
 `--logs`, `--game-mode auto|on|off`, `--set-state active|disabled|pause:<minutes>`,
 `--install`, `--uninstall`.
 

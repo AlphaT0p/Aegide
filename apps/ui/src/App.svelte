@@ -5,6 +5,7 @@
   import { relaunch } from '@tauri-apps/plugin-process'
   import { check } from '@tauri-apps/plugin-updater'
   import { onMount } from 'svelte'
+  import Behavior from './lib/Behavior.svelte'
   import Dashboard from './lib/Dashboard.svelte'
   import Logs from './lib/Logs.svelte'
   import Quarantine from './lib/Quarantine.svelte'
@@ -12,7 +13,7 @@
   import { errorText, i18n, setLang, t, type Lang } from './lib/i18n.svelte'
   import { service, startPolling } from './lib/service.svelte'
 
-  type Page = 'dashboard' | 'scan' | 'quarantine' | 'logs'
+  type Page = 'dashboard' | 'scan' | 'behavior' | 'quarantine' | 'logs'
   let page = $state<Page>('dashboard')
   let appVersion = $state('')
   let update = $state({ busy: false, msg: '' })
@@ -66,6 +67,7 @@
   const nav = [
     { id: 'dashboard', label: 'nav_dashboard', icon: 'M12 3l7 3v6c0 4.5-3 7.6-7 9-4-1.4-7-4.5-7-9V6l7-3z' },
     { id: 'scan', label: 'nav_scan', icon: 'M11 4a7 7 0 1 0 0 14a7 7 0 0 0 0-14zM20 20l-4-4' },
+    { id: 'behavior', label: 'nav_behavior', icon: 'M3 12h4l3-8 4 16 3-8h4' },
     { id: 'quarantine', label: 'nav_quarantine', icon: 'M4 7h16v13H4zM9 7V4h6v3M9 12h6' },
     { id: 'logs', label: 'nav_logs', icon: 'M5 4h14v16H5zM9 9h6M9 13h6M9 17h3' },
   ] as const
@@ -156,6 +158,8 @@
       <Dashboard />
     {:else if page === 'scan'}
       <Scan />
+    {:else if page === 'behavior'}
+      <Behavior />
     {:else if page === 'quarantine'}
       <Quarantine />
     {:else}
