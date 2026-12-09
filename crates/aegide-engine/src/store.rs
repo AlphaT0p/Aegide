@@ -1,6 +1,6 @@
 //! SQLite storage: hash cache, quarantine index, allowlist, event log, settings.
 
-use aegide_ipc::{LogEntry, QuarantineItem};
+use aegide_ipc::{AllowlistItem, LogEntry, QuarantineItem};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -24,12 +24,14 @@ CREATE TABLE IF NOT EXISTS events (
 );
 ";
 
+/// Current time, Unix seconds.
 pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// The engine SQLite database (one connection behind a mutex, WAL mode).
 pub struct Store {
     conn: Mutex<Connection>,
 }
@@ -39,9 +41,12 @@ pub struct Store {
 pub type CacheRow = (String, i64, i64, [u8; 32]);
 
 impl Store {
+    /// Opens or creates the database and migrates its schema.
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        // v0.3.1: the allowlist remembers which file was trusted. Fails harmlessly once added.
+        let _ = conn.execute_batch("ALTER TABLE allowlist ADD COLUMN path TEXT; ALTER TABLE allowlist ADD COLUMN threat TEXT;");
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -50,6 +55,7 @@ impl Store {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Hash of an unchanged file (same path, size and modification time).
     pub fn cached_hash(&self, path: &str, size: i64, mtime: i64) -> Option<[u8; 32]> {
         self.db()
             .query_row(
@@ -62,6 +68,7 @@ impl Store {
             .flatten()
     }
 
+    /// Stores file hashes in one transaction.
     pub fn cache_hashes(&self, rows: &[CacheRow]) -> rusqlite::Result<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
@@ -113,6 +120,7 @@ impl Store {
         rows.collect()
     }
 
+    /// Indexes a file stored in the vault.
     pub fn add_quarantine(&self, item: &QuarantineItem) -> rusqlite::Result<()> {
         self.db().execute(
             "INSERT INTO quarantine (id, original_path, sha256, threat, size, quarantined_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -145,14 +153,33 @@ impl Store {
         Ok(())
     }
 
-    pub fn allow(&self, sha256: &str) -> rusqlite::Result<()> {
+    /// Trusts a hash (restored file): it is never reported again.
+    pub fn allow(&self, sha256: &str, path: &str, threat: &str) -> rusqlite::Result<()> {
         self.db().execute(
-            "INSERT OR REPLACE INTO allowlist (sha256, added_at) VALUES (?1, ?2)",
-            params![sha256, now()],
+            "INSERT OR REPLACE INTO allowlist (sha256, added_at, path, threat) VALUES (?1, ?2, ?3, ?4)",
+            params![sha256, now(), path, threat],
         )?;
         Ok(())
     }
 
+    /// Most recently trusted first.
+    pub fn allowlist(&self) -> rusqlite::Result<Vec<AllowlistItem>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT sha256, path, threat, added_at FROM allowlist ORDER BY added_at DESC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AllowlistItem { sha256: r.get(0)?, path: r.get(1)?, threat: r.get(2)?, added_at: r.get(3)? })
+        })?;
+        rows.collect()
+    }
+
+    /// Returns the removed entry, if it existed.
+    pub fn disallow(&self, sha256: &str) -> rusqlite::Result<Option<AllowlistItem>> {
+        let item = self.allowlist()?.into_iter().find(|i| i.sha256 == sha256);
+        self.db().execute("DELETE FROM allowlist WHERE sha256 = ?1", [sha256])?;
+        Ok(item)
+    }
+
+    /// True if this hash was trusted by the user.
     pub fn is_allowed(&self, sha256: &str) -> bool {
         self.db()
             .query_row("SELECT 1 FROM allowlist WHERE sha256 = ?1", [sha256], |_| Ok(()))

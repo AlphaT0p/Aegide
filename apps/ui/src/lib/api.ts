@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
+import { locale, t } from './i18n.svelte'
 
 // Mirrors crates/aegide-ipc (serde snake_case).
 export type ProtState = 'active' | 'paused' | 'disabled'
@@ -47,6 +48,7 @@ export type QuarantineItem = {
   size: number
   quarantined_at: number
 }
+export type AllowlistItem = { sha256: string; path: string | null; threat: string | null; added_at: number }
 export type LogEntry = { id: number; ts: number; kind: string; message: string; path: string | null }
 export type UiError = { code: string; message: string }
 
@@ -61,12 +63,15 @@ export function rpc<T>(method: string, params?: unknown): Promise<T> {
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 export const formatDate = (ts: number) =>
-  new Date(ts * 1000).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'medium' })
+  new Date(ts * 1000).toLocaleString(locale(), { dateStyle: 'short', timeStyle: 'medium' })
+
+export const formatNumber = (n: number) => n.toLocaleString(locale())
 
 export function formatSize(n: number) {
-  if (n < 1024) return `${n} o`
-  if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} Ko`
-  return `${(n / 1024 ** 2).toFixed(1)} Mo`
+  const [b, k, m] = locale() === 'fr-FR' ? ['o', 'Ko', 'Mo'] : ['B', 'KB', 'MB']
+  if (n < 1024) return `${n} ${b}`
+  if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} ${k}`
+  return `${(n / 1024 ** 2).toFixed(1)} ${m}`
 }
 
 /** Keeps the start and the end of a long path visible. */
@@ -74,4 +79,4 @@ export const shortPath = (p: string, max = 72) =>
   p.length <= max ? p : `${p.slice(0, 24)}…${p.slice(p.length - (max - 25))}`
 
 export const scanLabel = (k: ScanKind | null) =>
-  k?.kind === 'quick' ? 'rapide' : k?.kind === 'full' ? 'complet' : 'personnalisé'
+  k?.kind === 'quick' ? t('kind_quick') : k?.kind === 'full' ? t('kind_full') : t('kind_custom')

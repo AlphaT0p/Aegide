@@ -62,6 +62,7 @@ pub fn apply_game_mode(core: &Core) {
     }
 }
 
+/// Status with engine, feed and game mode fields.
 pub fn full_status(core: &Core) -> Status {
     Status {
         signatures: core.engine.signature_count(),
@@ -74,6 +75,7 @@ pub fn full_status(core: &Core) -> Status {
     }
 }
 
+/// NUL-terminated UTF-16 for Win32 calls.
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -97,6 +99,8 @@ Usage : aegide-service <commande>
     --quarantine              liste les fichiers isolés
     --restore <id>            restaure un fichier (administrateur)
     --delete <id>             supprime définitivement un fichier (administrateur)
+    --allowlist               liste les hashs de confiance (fichiers restaurés)
+    --unallow <sha256>        retire un hash de la liste de confiance (administrateur)
   Journaux
     --logs [n]                affiche les n derniers événements (50 par défaut)
     --export <csv|json>       exporte le journal sur la sortie standard
@@ -130,6 +134,9 @@ fn main() -> ExitCode {
             .map(|i| println!("Restauré : {}", i.original_path)),
         ["--delete", id] => rpc::<QuarantineItem>(Call::DeleteQuarantine { id: id.to_string() })
             .map(|i| println!("Supprimé définitivement : {} ({})", i.original_path, i.threat)),
+        ["--allowlist"] => rpc::<Vec<aegide_ipc::AllowlistItem>>(Call::ListAllowlist).map(|v| print_allowlist(&v)),
+        ["--unallow", sha] => rpc::<aegide_ipc::AllowlistItem>(Call::RemoveAllowlist { sha256: sha.to_string() })
+            .map(|i| println!("Retiré de la liste de confiance : {}", i.path.as_deref().unwrap_or(&i.sha256))),
         ["--logs"] => logs(50),
         ["--logs", n] => n.parse().map_err(|_| "nombre invalide".into()).and_then(logs),
         ["--export", f] => export(f),
@@ -241,6 +248,15 @@ fn print_quarantine(items: &[QuarantineItem]) {
     }
     for i in items {
         println!("{}  {}  {} octets  {}", i.id, i.threat, i.size, i.original_path);
+    }
+}
+
+fn print_allowlist(items: &[aegide_ipc::AllowlistItem]) {
+    if items.is_empty() {
+        println!("Liste de confiance vide.");
+    }
+    for i in items {
+        println!("{}  {}  {}", i.sha256, i.threat.as_deref().unwrap_or("?"), i.path.as_deref().unwrap_or(""));
     }
 }
 

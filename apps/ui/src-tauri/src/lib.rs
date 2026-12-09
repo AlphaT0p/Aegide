@@ -1,3 +1,7 @@
+//! Aegide dashboard and tray (Tauri v2). Every protection action goes through the
+//! service's named pipe; admin-only calls are replayed through UAC (see `elevate`).
+//! Closing the window frees its WebView; the tray process stays for notifications.
+
 mod elevate;
 mod watch;
 
@@ -75,6 +79,18 @@ async fn export_logs(format: ExportFormat, path: PathBuf) -> Result<(), UiError>
     .await
 }
 
+/// "Test notifications" button: shows a toast and reports Windows' error, if any.
+#[tauri::command]
+fn test_notification(title: String, body: String) -> Result<(), UiError> {
+    watch::notify(&title, &body).map_err(|e| UiError::new("error", e))
+}
+
+/// The dashboard's language choice, for the toasts sent while its window is closed.
+#[tauri::command]
+fn set_language(lang: String) {
+    watch::set_french(lang == "fr");
+}
+
 /// Shows the dashboard, recreating its WebView if it was closed.
 fn open_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -95,17 +111,18 @@ fn open_main(app: &AppHandle) {
     }
 }
 
+/// Builds the Tauri app: plugins, commands, tray, then the event loop.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_notification::init())
-        .invoke_handler(tauri::generate_handler![rpc, export_logs])
+        .invoke_handler(tauri::generate_handler![rpc, export_logs, test_notification, set_language])
         .setup(|app| {
             app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
-            let open = MenuItem::with_id(app, "open", "Ouvrir Aegide", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quitter l'interface", true, None::<&str>)?;
+            watch::start(); // sets the OS language first, used by the tray menu below
+            let open = MenuItem::with_id(app, "open", watch::tr("Ouvrir Aegide", "Open Aegide"), true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", watch::tr("Quitter l'interface", "Quit the interface"), true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
             TrayIconBuilder::with_id("main")
                 .icon(app.default_window_icon().cloned().expect("icône de l'application"))
@@ -129,7 +146,6 @@ pub fn run() {
                 })
                 .build(app)?;
             open_main(app.handle());
-            watch::start(app.handle().clone());
             Ok(())
         })
         .build(tauri::generate_context!())

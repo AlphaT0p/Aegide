@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
 
+/// Registry kill switch: a non-zero DWORD here keeps protection disabled at start.
 pub const EMERGENCY_KEY: &str = r"SOFTWARE\Aegide";
 pub const EMERGENCY_VALUE: &str = "EmergencyDisable";
 
@@ -33,6 +34,7 @@ struct Inner {
     pause_until: Option<Instant>,
 }
 
+/// Protection state machine: Active, Paused (auto-resume timer) or Disabled.
 pub struct Controller {
     inner: Mutex<Inner>,
     wake: Condvar,
@@ -58,6 +60,7 @@ impl Controller {
         ctrl
     }
 
+    /// Current state; signature and game mode fields are filled in by `full_status`.
     pub fn status(&self) -> Status {
         let g = self.inner.lock().unwrap();
         Status {

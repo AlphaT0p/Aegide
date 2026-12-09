@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+/// Setting holding the abuse.ch Auth-Key.
 pub const KEY_SETTING: &str = "abusech_auth_key";
+/// Setting holding the last successful download time.
 pub const UPDATED_SETTING: &str = "sig_updated_at";
 const INTERVAL_SECS: i64 = 4 * 3600;
 const RETRY_SECS: i64 = 15 * 60;
@@ -17,6 +19,7 @@ const MAX_BODY: u64 = 64 * 1024 * 1024;
 /// CSV column holding the malware family (MalwareBazaar export layout).
 const SIGNATURE_COLUMN: usize = 8;
 
+/// State of the signature feed worker.
 #[derive(Default)]
 pub struct Feed {
     running: AtomicBool,
@@ -43,10 +46,12 @@ pub fn valid_key(k: &str) -> bool {
     !k.is_empty() && k.len() <= 128 && k.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// Last successful feed download (Unix seconds).
 pub fn updated_at(core: &Core) -> Option<i64> {
     core.engine.setting(UPDATED_SETTING)?.parse().ok()
 }
 
+/// Starts the feed worker: first try 30 s after start, then every 4 hours.
 pub fn start(core: Arc<Core>) {
     let started = std::thread::Builder::new().name("signatures".into()).spawn(move || {
         aegide_engine::win::enter_background_mode();
@@ -72,7 +77,7 @@ fn due(core: &Core) -> bool {
         && updated_at(core).is_none_or(|u| t - u >= INTERVAL_SECS)
 }
 
-/// "Mettre à jour maintenant": runs in the background, the status shows the result.
+/// Manual "update now": runs in the background, the status shows the result.
 pub fn trigger(core: &Arc<Core>) -> Result<(), RpcError> {
     let fail = |code, message: &str| Err(RpcError { code, message: message.into() });
     if core.ctrl.status().state == State::Disabled {

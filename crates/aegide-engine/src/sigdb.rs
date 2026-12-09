@@ -16,6 +16,7 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
+/// A SHA-256 digest.
 pub type Hash = [u8; 32];
 
 const MAGIC: &[u8; 8] = b"AEGSIG01";
@@ -25,14 +26,17 @@ const ENTRY: usize = 36;
 /// Signature set compiled into the binary and written on first start.
 pub const DEFAULT_SOURCE: &str = include_str!("../signatures/default.txt");
 
+/// SHA-256 of an in-memory buffer.
 pub fn sha256(data: &[u8]) -> Hash {
     Sha256::digest(data).into()
 }
 
+/// Lower-case hexadecimal.
 pub fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Parses a 64-character hexadecimal SHA-256; `None` if malformed.
 pub fn parse_hex(s: &str) -> Option<Hash> {
     if s.len() != 64 || !s.is_ascii() {
         return None;
@@ -99,6 +103,7 @@ pub fn build(source: Vec<(Hash, String)>) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// A read-only, memory-mapped signature database.
 pub struct SigDb {
     map: Mmap,
     count: usize,
@@ -106,6 +111,7 @@ pub struct SigDb {
 }
 
 impl SigDb {
+    /// Maps and validates a database file.
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         // The file is only replaced by the service itself, never modified in place.
@@ -157,6 +163,7 @@ impl SigDb {
         self.entries().chunks_exact(ENTRY).map(|e| (e[..32].try_into().unwrap(), self.name(e)))
     }
 
+    /// Threat name for this hash, if it is a known signature.
     pub fn lookup(&self, hash: &Hash) -> Option<&str> {
         let entries = self.entries();
         let (mut lo, mut hi) = (0, self.count);

@@ -29,10 +29,12 @@ fn cli_args(call: &Call) -> Result<String, UiError> {
         Call::SetState(Target::Paused { minutes }) => format!("--set-state pause:{minutes}"),
         Call::RestoreQuarantine { id } => format!("--restore {}", hex_id(id)?),
         Call::DeleteQuarantine { id } => format!("--delete {}", hex_id(id)?),
+        Call::RemoveAllowlist { sha256 } => format!("--unallow {}", hex_id(sha256)?),
         _ => return Err(UiError::new("error", "action sans élévation possible")),
     })
 }
 
+/// Replays `call` as an elevated CLI command (UAC prompt) and waits for it.
 pub fn run(call: &Call) -> Result<(), UiError> {
     let args = cli_args(call)?;
     // The installer puts aegide-service.exe (sidecar) next to the UI exe, as does cargo in target\.
@@ -88,5 +90,6 @@ mod tests {
         assert_eq!(cli_args(&Call::DeleteQuarantine { id: "ff".into() }).unwrap(), "--delete ff");
         assert!(cli_args(&Call::DeleteQuarantine { id: "ab & calc".into() }).is_err());
         assert!(cli_args(&Call::GetStatus).is_err());
+        assert_eq!(cli_args(&Call::RemoveAllowlist { sha256: "ab".into() }).unwrap(), "--unallow ab");
     }
 }

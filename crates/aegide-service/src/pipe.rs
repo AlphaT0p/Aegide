@@ -208,6 +208,8 @@ fn handle(call: Call, core: &Arc<Core>) -> Result<Value, RpcError> {
         Call::ListQuarantine => json(engine.list_quarantine().map_err(engine_error)?),
         Call::RestoreQuarantine { id } => json(engine.restore(&id).map_err(engine_error)?),
         Call::DeleteQuarantine { id } => json(engine.delete_quarantined(&id).map_err(engine_error)?),
+        Call::ListAllowlist => json(engine.list_allowlist().map_err(engine_error)?),
+        Call::RemoveAllowlist { sha256 } => json(engine.remove_allowlist(&sha256).map_err(engine_error)?),
         Call::GetLogs { limit, after_id } => json(engine.logs(limit, after_id).map_err(engine_error)?),
         Call::ExportLogs { format } => json(engine.export_logs(format).map_err(engine_error)?),
     }

@@ -1,12 +1,15 @@
 //! Aegide scan engine: signatures, verdict cache, encrypted quarantine, event log.
 
+/// File enumeration (scan roots, directory walker) and streaming SHA-256.
 pub mod scan;
+/// Memory-mapped signature database (sorted SHA-256 hashes, binary search).
 pub mod sigdb;
 mod store;
 mod vault;
+/// Thin Win32 helpers: priorities, EcoQoS, DPAPI, directory ACL.
 pub mod win;
 
-use aegide_ipc::{ExportFormat, LogEntry, QuarantineItem, ScanKind, ScanOutcome, ScanStatus, Threat};
+use aegide_ipc::{AllowlistItem, ExportFormat, LogEntry, QuarantineItem, ScanKind, ScanOutcome, ScanStatus, Threat};
 use rayon::iter::{ParallelBridge, ParallelIterator};
 use scan::{Entry, Walker};
 use sigdb::{Hash, SigDb};
@@ -27,6 +30,7 @@ pub const MAX_FILE_SIZE: u64 = 128 * 1024 * 1024;
 const CACHE_BATCH: usize = 512;
 const MAX_LOG_EXPORT: u32 = 100_000;
 
+/// Engine failure, mapped to an IPC error code by the service.
 #[derive(Debug)]
 pub enum EngineError {
     Busy,
@@ -71,6 +75,7 @@ struct ScanRun {
     done_bytes: u64,
 }
 
+/// Result of checking one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Clean,
@@ -83,6 +88,8 @@ pub enum Verdict {
     Malicious { name: String, sha256: String },
 }
 
+/// The scan engine: signatures, hash cache, encrypted quarantine, allowlist and event log, all
+/// in one data directory. Shared by the service threads (`Arc<Engine>`).
 pub struct Engine {
     data_dir: PathBuf,
     /// Swapped whole on update: readers keep the old mapping until they drop it.
@@ -144,6 +151,7 @@ impl Engine {
         self.sigs.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// Number of hashes in the loaded signature database.
     pub fn signature_count(&self) -> u64 {
         self.sigs().len() as u64
     }
@@ -175,10 +183,12 @@ impl Engine {
         Ok(added)
     }
 
+    /// Reads a persisted setting (SQLite `meta` table).
     pub fn setting(&self, key: &str) -> Option<String> {
         self.store.meta(key)
     }
 
+    /// Writes a persisted setting; `None` removes it.
     pub fn set_setting(&self, key: &str, value: Option<&str>) -> Result<()> {
         Ok(self.store.set_meta(key, value)?)
     }
@@ -196,12 +206,14 @@ impl Engine {
         v
     }
 
+    /// Appends an event to the log (never fails).
     pub fn log(&self, kind: &str, message: &str, path: Option<&str>) {
         self.store.add_event(kind, message, path);
     }
 
     // ---------- scanning ----------
 
+    /// Starts a quick, full or custom scan on a background thread. One scan at a time.
     pub fn start_scan(self: &Arc<Self>, kind: ScanKind) -> Result<()> {
         let roots = match &kind {
             ScanKind::Quick => scan::quick_roots(),
@@ -242,12 +254,14 @@ impl Engine {
         Ok(())
     }
 
+    /// Asks the running scan to stop (it finishes the files in flight).
     pub fn cancel_scan(&self) {
         if lock(&self.run).status.running {
             self.cancel.store(true, Ordering::SeqCst);
         }
     }
 
+    /// Progress of the running scan, or the result of the last one.
     pub fn scan_status(&self) -> ScanStatus {
         let run = lock(&self.run);
         let mut s = run.status.clone();
@@ -379,7 +393,7 @@ impl Engine {
         if cached { Verdict::Cached } else { Verdict::Clean }
     }
 
-    /// Logs a detection and moves the file to quarantine. `origin`: "scan", "temps réel"...
+    /// Logs a detection and moves the file to quarantine. `origin` is shown in the log (French UI text: "scan", "temps réel", "processus").
     pub fn neutralize(&self, path: &Path, name: &str, sha256: &str, origin: &str) -> Threat {
         let shown = path.to_string_lossy().into_owned();
         self.log("threat_detected", &format!("Menace détectée ({origin}) : {name}"), Some(&shown));
@@ -445,6 +459,7 @@ impl Engine {
         Ok(item)
     }
 
+    /// Quarantined files, most recent first.
     pub fn list_quarantine(&self) -> Result<Vec<QuarantineItem>> {
         Ok(self.store.quarantine_items()?)
     }
@@ -467,7 +482,7 @@ impl Engine {
             fs::create_dir_all(parent)?;
         }
         fs::File::create_new(dest).and_then(|mut f| io::Write::write_all(&mut f, &data))?;
-        self.store.allow(&item.sha256)?;
+        self.store.allow(&item.sha256, &item.original_path, &item.threat)?;
         self.store.remove_quarantine(id)?;
         self.vault.remove(id)?;
         self.log("restored", &format!("Restauré et ajouté à la liste de confiance : {}", item.threat), Some(&item.original_path));
@@ -483,6 +498,24 @@ impl Engine {
         Ok(item)
     }
 
+    // ---------- allowlist ----------
+
+    /// Trusted hashes, most recent first.
+    pub fn list_allowlist(&self) -> Result<Vec<AllowlistItem>> {
+        Ok(self.store.allowlist()?)
+    }
+
+    /// The hash is detected again from now on (next scan, or next change of the file).
+    pub fn remove_allowlist(&self, sha256: &str) -> Result<AllowlistItem> {
+        let item = self
+            .store
+            .disallow(sha256)?
+            .ok_or_else(|| EngineError::NotFound(format!("hash absent de la liste de confiance : {sha256}")))?;
+        let label = item.threat.as_deref().unwrap_or("?");
+        self.log("allowlist_removed", &format!("Retiré de la liste de confiance : {label}"), item.path.as_deref());
+        Ok(item)
+    }
+
     // ---------- logs ----------
 
     /// Most recent first, or with `after_id` the newer events oldest first.
@@ -494,6 +527,7 @@ impl Engine {
         })
     }
 
+    /// Last 100 000 events as CSV (spreadsheet-safe) or JSON.
     pub fn export_logs(&self, format: ExportFormat) -> Result<String> {
         let events = self.store.events(MAX_LOG_EXPORT)?;
         Ok(match format {
@@ -603,6 +637,10 @@ mod tests {
         engine.restore(&items[0].id).unwrap();
         assert_eq!(fs::read(&bad).unwrap(), TEST_FILE);
         assert!(engine.list_quarantine().unwrap().is_empty());
+        let allowed = engine.list_allowlist().unwrap();
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].path.as_deref(), Some(bad.to_string_lossy().as_ref()));
+        assert_eq!(allowed[0].threat.as_deref(), Some("Aegide-Test-File"));
 
         // Restored file is trusted; clean.txt now comes from the verdict cache.
         let s = scan_and_wait(&engine, &target);
@@ -610,6 +648,12 @@ mod tests {
         assert_eq!(s.files_from_cache, 1);
         let s = scan_and_wait(&engine, &target);
         assert_eq!(s.files_from_cache, 2);
+
+        // Untrusted again: detected from the cached hash, without re-reading the file.
+        let sha = allowed[0].sha256.clone();
+        engine.remove_allowlist(&sha).unwrap();
+        assert!(matches!(engine.remove_allowlist(&sha), Err(EngineError::NotFound(_))));
+        assert!(matches!(engine.check_path(&bad), Verdict::Malicious { .. }));
 
         // Quarantine survives a restart (DPAPI key reloaded), then permanent delete.
         let item = engine.quarantine_file(&bad, "Manual").unwrap();
@@ -621,7 +665,7 @@ mod tests {
         assert!(!data.join("quarantine").join(format!("{}.bin", item.id)).exists());
 
         let kinds: Vec<String> = engine.logs(100, None).unwrap().into_iter().map(|e| e.kind).collect();
-        for k in ["scan_started", "threat_detected", "quarantined", "restored", "deleted", "scan_finished"] {
+        for k in ["scan_started", "threat_detected", "quarantined", "restored", "allowlist_removed", "deleted", "scan_finished"] {
             assert!(kinds.iter().any(|x| x == k), "missing event {k}");
         }
         let csv = engine.export_logs(ExportFormat::Csv).unwrap();

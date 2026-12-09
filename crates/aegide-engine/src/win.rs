@@ -23,6 +23,7 @@ use windows_sys::Win32::System::Threading::{
     THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
 };
 
+/// NUL-terminated UTF-16 for Win32 calls.
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -109,6 +110,7 @@ pub fn dpapi_protect(data: &[u8]) -> io::Result<Vec<u8>> {
     dpapi(data, true)
 }
 
+/// Opens a blob sealed by `dpapi_protect` on this machine.
 pub fn dpapi_unprotect(data: &[u8]) -> io::Result<Vec<u8>> {
     dpapi(data, false)
 }

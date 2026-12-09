@@ -18,6 +18,7 @@ pub const SKIP_ATTRS: u32 = FILE_ATTRIBUTE_REPARSE_POINT
     | FILE_ATTRIBUTE_RECALL_ON_OPEN
     | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 
+/// A regular file found by a walk, with what the hash cache needs.
 pub struct Entry {
     pub path: PathBuf,
     pub size: u64,
@@ -48,6 +49,7 @@ pub struct Walker<'a> {
 }
 
 impl<'a> Walker<'a> {
+    /// Walks `roots` (files and folders), skipping `exclude` (the engine data directory).
     pub fn new(roots: &[PathBuf], exclude: &'a Path, cancel: &'a AtomicBool) -> Self {
         let (stack, files) = roots.iter().cloned().partition(|p| p.is_dir());
         Self { stack, files, current: None, exclude, cancel }
@@ -142,6 +144,7 @@ pub fn quick_roots() -> Vec<PathBuf> {
     roots
 }
 
+/// Full scan: the whole system drive.
 pub fn full_roots() -> Vec<PathBuf> {
     vec![system_drive()]
 }

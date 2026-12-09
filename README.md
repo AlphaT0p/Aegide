@@ -1,0 +1,147 @@
+# Aegide
+
+[![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust)](https://www.rust-lang.org/)
+[![Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri)](https://v2.tauri.app/)
+[![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows)](https://www.microsoft.com/windows)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+**A lightweight, open-source antivirus for Windows, built for gamers and small businesses.**
+Aegide protects your PC in real time while staying out of the way: it drops to background
+priority, never interrupts a game, and can always be fully turned off by an administrator.
+
+### [⬇ Download Latest Release](https://github.com/AlphaT0p/Aegide/releases/latest)
+
+> Aegide is young software. It complements, and does not replace, Microsoft Defender.
+
+## Features
+
+- **Real-time protection**: new and modified files in Downloads, Desktop, Temp and startup
+  folders are checked within seconds; malicious processes are terminated, then quarantined.
+- **Game Mode**: detects fullscreen apps and known games automatically. Scans pause,
+  signature downloads wait, and notifications are held until you stop playing.
+- **EcoQoS and background priority**: the engine runs with Windows' efficiency mode
+  (`PROCESS_MODE_BACKGROUND` + EcoQoS), so it uses spare cycles and efficient cores only.
+- **AES-256-GCM quarantine**: threats are encrypted at rest with a key sealed by machine
+  DPAPI. Restore or delete them from the dashboard (administrator approval required).
+- **Trusted list**: a restored file is never reported again; remove it at any time.
+- **Live signatures**: SHA-256 hashes from the abuse.ch MalwareBazaar feed, refreshed every
+  4 hours, memory-mapped and hot-swapped without restarting.
+- **Fast rescans**: a SQLite hash cache skips unchanged files.
+- **Fully disableable**: pause, disable, or set the registry kill switch
+  `HKLM\SOFTWARE\Aegide\EmergencyDisable` (DWORD 1). Lowering protection needs admin rights.
+- **Bilingual interface**: English and French, following the Windows language by default.
+- **Tiny footprint**: a **~4.5 MB** installer, signed auto-updates.
+
+## Screenshots
+
+Screenshots live in [`docs/screenshots/`](docs/screenshots/).
+
+| Dashboard | Scan | Quarantine |
+|---|---|---|
+| ![Dashboard](docs/screenshots/dashboard.png) | ![Scan](docs/screenshots/scan.png) | ![Quarantine](docs/screenshots/quarantine.png) |
+
+## Architecture
+
+Four Rust crates in one Cargo workspace:
+
+```
+                ┌──────────────────────────────────────────┐
+                │  aegide-ui  (apps/ui/src-tauri)          │
+                │  Tauri v2 + Svelte 5 dashboard, tray,    │
+                │  toast notifications, UAC elevation      │
+                └───────────────────┬──────────────────────┘
+                                    │ JSON lines over \\.\pipe\aegide
+                                    │ (ACL-protected, admin calls checked)
+                ┌───────────────────▼──────────────────────┐
+                │  aegide-ipc  (crates/aegide-ipc)         │
+                │  Shared protocol: Call, Status, errors,  │
+                │  pipe client                             │
+                └───────────────────┬──────────────────────┘
+                                    │
+                ┌───────────────────▼──────────────────────┐
+                │  aegide-service  (crates/aegide-service) │
+                │  Windows service (LocalSystem): pipe     │
+                │  server, protection state, real-time     │
+                │  watchers, process monitor, Game Mode,   │
+                │  MalwareBazaar feed, CLI                 │
+                └───────────────────┬──────────────────────┘
+                                    │
+                ┌───────────────────▼──────────────────────┐
+                │  aegide-engine  (crates/aegide-engine)   │
+                │  Signature DB (mmap), scanner, SQLite    │
+                │  hash cache and logs, AES-256-GCM vault, │
+                │  allowlist                               │
+                └──────────────────────────────────────────┘
+```
+
+Data lives in `C:\ProgramData\Aegide` (readable by administrators and SYSTEM only).
+
+## Building
+
+Requirements: Windows 10/11 x64, [Rust](https://rustup.rs/) (stable, MSVC), Node.js 20+,
+and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) (WebView2, VS Build Tools).
+
+```powershell
+git clone https://github.com/AlphaT0p/Aegide.git
+cd Aegide
+cargo build --workspace
+cd apps/ui
+npm install
+npm run check
+```
+
+Run the engine in a console (no install), then the dashboard in another terminal:
+
+```powershell
+# terminal 1 (elevated)
+cargo run -p aegide-service -- --console
+# terminal 2
+cd apps/ui; npm run tauri dev
+```
+
+Set `AEGIDE_PIPE=\\.\pipe\aegide-dev` in both terminals to test next to an installed copy.
+
+### Tests
+
+```powershell
+cargo test --workspace
+cd apps/ui; npm run check
+```
+
+### Installer
+
+```powershell
+cd apps/ui
+$env:TAURI_SIGNING_PRIVATE_KEY = Get-Content -Raw "$HOME\.tauri\aegide-updater.key"
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""
+npm run bundle
+```
+
+The NSIS installer and its `.sig` land in `target/release/bundle/nsis/`. Without your own
+signing key, generate one with `npx tauri signer generate` and replace `pubkey` in
+`apps/ui/src-tauri/tauri.conf.json`.
+
+## Live signatures (abuse.ch key)
+
+MalwareBazaar exports require a free abuse.ch Auth-Key:
+
+1. Sign in at [auth.abuse.ch](https://auth.abuse.ch/) and copy your **Auth-Key**.
+2. In an elevated terminal:
+   ```powershell
+   & "C:\Program Files\Aegide\aegide-service.exe" --set-feed-key <YOUR_KEY>
+   & "C:\Program Files\Aegide\aegide-service.exe" --update-signatures
+   ```
+
+The key is stored in the service database, never sent anywhere but abuse.ch. Without a key,
+Aegide uses its built-in signatures only.
+
+## Command line
+
+`aegide-service --help` lists every command: `--status`, `--scan quick|full|<path>`,
+`--quarantine`, `--restore <id>`, `--delete <id>`, `--allowlist`, `--unallow <sha256>`,
+`--logs`, `--game-mode auto|on|off`, `--set-state active|disabled|pause:<minutes>`,
+`--install`, `--uninstall`.
+
+## License
+
+[MIT](LICENSE) © 2026 AlphaT0p

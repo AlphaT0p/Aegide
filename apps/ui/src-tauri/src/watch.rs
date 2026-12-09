@@ -3,20 +3,51 @@
 //! - turns new threat events into Windows notifications, held back during game mode.
 
 use aegide_ipc::{Call, LogEntry, Status};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tauri::AppHandle;
-use tauri_plugin_notification::NotificationExt;
 
 const TICK: Duration = Duration::from_secs(3);
 
-pub fn start(app: AppHandle) {
-    std::thread::Builder::new()
-        .name("aegide-watch".into())
-        .spawn(move || run(&app))
-        .expect("thread de surveillance");
+/// AppUserModelID the installer sets on the Start menu shortcut (= tauri.conf `identifier`).
+/// Windows only shows toasts for an AUMID registered by such a shortcut.
+const APP_ID: &str = "fr.aegide.app";
+
+/// UI language for tray-side texts: the OS language until the dashboard sets it.
+static FRENCH: AtomicBool = AtomicBool::new(false);
+
+/// Sets the language of tray texts (notifications, menu).
+pub fn set_french(on: bool) {
+    FRENCH.store(on, Ordering::Relaxed);
 }
 
-fn run(app: &AppHandle) {
+/// Picks the French or English text.
+pub fn tr(fr: &'static str, en: &'static str) -> &'static str {
+    if FRENCH.load(Ordering::Relaxed) { fr } else { en }
+}
+
+/// Shows a toast now. Errors are returned (not swallowed) so the UI can report them.
+pub fn notify(title: &str, body: &str) -> Result<(), String> {
+    tauri_winrt_notification::Toast::new(APP_ID).title(title).text1(body).show().map_err(|e| format!("{e:?}"))
+}
+
+/// Starts the background loop (fullscreen reports and notifications).
+pub fn start() {
+    set_french(os_is_french());
+    std::thread::Builder::new().name("aegide-watch".into()).spawn(run).expect("watch thread");
+}
+
+fn os_is_french() -> bool {
+    // LANG_FRENCH = 0x0C in the low 10 bits of the UI language id.
+    unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 0x0c }
+}
+
+fn toast(title: &str, body: &str) {
+    if let Err(e) = notify(title, body) {
+        eprintln!("[aegide-ui] notification failed: {e}");
+    }
+}
+
+fn run() {
     let mut cursor: Option<i64> = None;
     let mut held: Vec<LogEntry> = Vec::new();
     loop {
@@ -41,16 +72,20 @@ fn run(app: &AppHandle) {
         for e in events {
             match e.kind.as_str() {
                 // Not isolated: the user must act, even in the middle of a game.
-                "quarantine_failed" => notify(app, "Menace NON isolée", &body(&e)),
+                "quarantine_failed" => toast(tr("Menace NON isolée", "Threat NOT isolated"), &body(&e)),
                 "quarantined" if gaming => held.push(e),
-                "quarantined" => notify(app, "Menace neutralisée", &body(&e)),
+                "quarantined" => toast(tr("Menace neutralisée", "Threat neutralized"), &body(&e)),
                 _ => {}
             }
         }
         if !gaming && !held.is_empty() {
             let n = held.len();
-            let text = if n == 1 { body(&held[0]) } else { format!("{n} menaces mises en quarantaine pendant la partie.") };
-            notify(app, "Aegide : pendant votre partie", &text);
+            let text = match n {
+                1 => body(&held[0]),
+                _ if FRENCH.load(Ordering::Relaxed) => format!("{n} menaces mises en quarantaine pendant la partie."),
+                _ => format!("{n} threats quarantined while you were playing."),
+            };
+            toast(tr("Aegide : pendant votre partie", "Aegide: while you were playing"), &text);
             held.clear();
         }
     }
@@ -59,10 +94,6 @@ fn run(app: &AppHandle) {
 fn body(e: &LogEntry) -> String {
     let file = e.path.as_deref().and_then(|p| p.rsplit('\\').next()).unwrap_or("");
     format!("{}\n{file}", e.message)
-}
-
-fn notify(app: &AppHandle, title: &str, body: &str) {
-    let _ = app.notification().builder().title(title).body(body).show();
 }
 
 mod fullscreen {

@@ -33,6 +33,7 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Starts the folder watchers and the process monitor (background priority threads).
 pub fn start(core: Arc<Core>) {
     let (tx, rx) = mpsc::channel::<PathBuf>();
     let mut watchers = Vec::new();
@@ -173,6 +174,7 @@ mod process {
     pub struct Process(HANDLE);
 
     impl Process {
+        /// Opens a process to read its image path and, if malicious, terminate it.
         pub fn open(pid: u32) -> Option<Self> {
             if pid <= 4 {
                 return None; // Idle and System
@@ -184,6 +186,7 @@ mod process {
             (!h.is_null()).then_some(Self(h))
         }
 
+        /// Full path of the process executable.
         pub fn image_path(&self) -> Option<PathBuf> {
             let mut buf = vec![0u16; 32_768];
             let mut len = buf.len() as u32;

@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { asError, formatDate, rpc, type GameModeSetting, type Target } from './api'
+  import { formatDate, formatNumber, rpc, type GameModeSetting, type Target } from './api'
+  import { errorText, t } from './i18n.svelte'
   import { refresh, service } from './service.svelte'
 
   let busy = $state(false)
@@ -13,7 +14,7 @@
       service.pausedFor = target.state === 'paused' ? target.minutes : null
       await refresh()
     } catch (e) {
-      notice = asError(e).message
+      notice = errorText(e)
     } finally {
       busy = false
     }
@@ -25,7 +26,7 @@
       await rpc('set_game_mode', { mode })
       await refresh()
     } catch (e) {
-      notice = asError(e).message
+      notice = errorText(e)
     }
   }
 
@@ -36,46 +37,49 @@
     try {
       await rpc('update_signatures')
     } catch (e) {
-      notice = asError(e).message
+      notice = errorText(e)
     } finally {
       setTimeout(() => (updating = false), 2000)
     }
   }
 
-  const gameModes: { mode: GameModeSetting; label: string }[] = [
-    { mode: 'auto', label: 'Auto' },
-    { mode: 'on', label: 'Forcé' },
-    { mode: 'off', label: 'Jamais' },
-  ]
+  const gameModes = [
+    { mode: 'auto', label: 'game_auto' },
+    { mode: 'on', label: 'game_on' },
+    { mode: 'off', label: 'game_off' },
+  ] as const
 
   const clock = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
 
   const look = $derived.by(() => {
     const status = service.status
-    if (service.link === 'connecting') return { accent: 'var(--color-muted)', title: 'Connexion…', sub: '' }
-    if (!status) return { accent: 'var(--color-muted)', title: 'Service arrêté', sub: 'Le moteur Aegide ne répond pas' }
-    if (status.emergency_off)
-      return { accent: 'var(--color-off)', title: 'Coupure d’urgence', sub: 'Désactivé par le registre au démarrage' }
+    if (service.link === 'connecting') return { accent: 'var(--color-muted)', title: t('connecting'), sub: '' }
+    if (!status) return { accent: 'var(--color-muted)', title: t('service_stopped'), sub: t('service_stopped_sub') }
+    if (status.emergency_off) return { accent: 'var(--color-off)', title: t('emergency_title'), sub: t('emergency_sub') }
     switch (status.state) {
       case 'active':
-        return { accent: 'var(--color-active)', title: 'Protégé', sub: `${status.signatures} signatures chargées` }
+        return {
+          accent: 'var(--color-active)',
+          title: t('protected'),
+          sub: t('signatures_loaded', { n: formatNumber(status.signatures) }),
+        }
       case 'paused':
         return {
           accent: 'var(--color-pause)',
-          title: 'En pause',
-          sub: `Reprise automatique dans ${clock(status.pause_remaining_secs ?? 0)}`,
+          title: t('paused'),
+          sub: t('resumes_in', { t: clock(status.pause_remaining_secs ?? 0) }),
         }
       case 'disabled':
-        return { accent: 'var(--color-off)', title: 'Désactivé', sub: 'Aucune surveillance en cours' }
+        return { accent: 'var(--color-off)', title: t('disabled'), sub: t('disabled_sub') }
     }
   })
 
-  const actions: { label: string; target: Target; color: string; admin: boolean }[] = [
-    { label: 'Actif', target: { state: 'active' }, color: 'var(--color-active)', admin: false },
-    { label: 'Pause 15 min', target: { state: 'paused', minutes: 15 }, color: 'var(--color-pause)', admin: true },
-    { label: 'Pause 1 h', target: { state: 'paused', minutes: 60 }, color: 'var(--color-pause)', admin: true },
-    { label: 'Désactiver', target: { state: 'disabled' }, color: 'var(--color-off)', admin: true },
-  ]
+  const actions = [
+    { label: 'action_active', target: { state: 'active' }, color: 'var(--color-active)', admin: false },
+    { label: 'action_pause15', target: { state: 'paused', minutes: 15 }, color: 'var(--color-pause)', admin: true },
+    { label: 'action_pause60', target: { state: 'paused', minutes: 60 }, color: 'var(--color-pause)', admin: true },
+    { label: 'action_disable', target: { state: 'disabled' }, color: 'var(--color-off)', admin: true },
+  ] as const satisfies readonly { label: string; target: Target; color: string; admin: boolean }[]
 
   const pressed = (t: Target) =>
     !!service.status &&
@@ -116,13 +120,13 @@
       </h1>
       <p class="mt-1 font-mono text-sm text-muted tabular-nums">{look.sub}</p>
       {#if service.status?.state === 'active' && !service.status.emergency_off}
-        <p class="mt-1 text-xs text-safe">Temps réel : fichiers et processus surveillés</p>
+        <p class="mt-1 text-xs text-safe">{t('realtime_on')}</p>
       {/if}
       {#if service.status?.game_mode.active}
         <p
           class="mt-3 inline-flex items-center gap-2 rounded-full border border-pause/60 bg-pause/10 px-3 py-1 text-xs font-semibold tracking-[0.25em] text-pause shadow-[0_0_16px_-6px_var(--color-pause)]"
         >
-          MODE JEU
+          {t('game_mode_badge')}
           <span class="font-normal tracking-normal text-muted">{service.status.game_mode.reason}</span>
         </p>
       {/if}
@@ -131,13 +135,12 @@
 
   {#if service.link === 'offline'}
     <p class="rounded-xl border border-edge bg-surface px-4 py-3 text-xs leading-relaxed text-muted">
-      Démarrez le moteur : <code class="font-mono text-text">aegide-service --console</code>
-      ou installez le service avec <code class="font-mono text-text">--install</code>. Reconnexion automatique.
+      {t('offline_help', { console: 'aegide-service --console', install: 'aegide-service --install' })}
       {#if service.linkError}<span class="mt-1 block text-off">{service.linkError}</span>{/if}
     </p>
   {/if}
 
-  <section class="grid grid-cols-2 gap-3" aria-label="État de la protection">
+  <section class="grid grid-cols-2 gap-3" aria-label={t('state_label')}>
     {#each actions as a (a.label)}
       <button
         type="button"
@@ -151,12 +154,12 @@
           aria-pressed:border-(--btn) aria-pressed:bg-(--btn)/10 aria-pressed:text-(--btn) aria-pressed:shadow-[0_0_18px_-6px_var(--btn)]
           disabled:cursor-not-allowed disabled:opacity-40"
       >
-        {a.label}
+        {t(a.label)}
         {#if a.admin}
           <svg class="size-3 opacity-60" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" />
           </svg>
-          <span class="sr-only">(administrateur)</span>
+          <span class="sr-only">{t('admin_hint')}</span>
         {/if}
       </button>
     {/each}
@@ -166,8 +169,8 @@
     {@const st = service.status}
     <section class="grid grid-cols-2 gap-3 text-xs">
       <div class="rounded-xl border border-edge bg-surface p-3">
-        <p class="text-muted">Mode Jeu</p>
-        <div class="mt-2 flex gap-1" role="group" aria-label="Mode Jeu">
+        <p class="text-muted">{t('game_mode')}</p>
+        <div class="mt-2 flex gap-1" role="group" aria-label={t('game_mode')}>
           {#each gameModes as g (g.mode)}
             <button
               type="button"
@@ -175,31 +178,31 @@
               onclick={() => setGameMode(g.mode)}
               class="flex-1 rounded-md border border-edge px-2 py-1 transition hover:border-pause hover:text-pause focus-visible:outline-2 focus-visible:outline-pause aria-pressed:border-pause aria-pressed:bg-pause/10 aria-pressed:text-pause"
             >
-              {g.label}
+              {t(g.label)}
             </button>
           {/each}
         </div>
       </div>
       <div class="rounded-xl border border-edge bg-surface p-3">
         <div class="flex items-center justify-between">
-          <p class="text-muted">Signatures</p>
+          <p class="text-muted">{t('signatures')}</p>
           <button
             type="button"
             disabled={!st.feed_configured || st.signatures_updating || updating}
             onclick={updateSignatures}
             class="rounded-md border border-edge px-2 py-0.5 transition enabled:hover:border-active enabled:hover:text-active focus-visible:outline-2 focus-visible:outline-active disabled:opacity-40"
           >
-            {st.signatures_updating || updating ? 'Mise à jour…' : 'Mettre à jour'}
+            {st.signatures_updating || updating ? t('updating') : t('update_now')}
           </button>
         </div>
-        <p class="mt-1 font-mono text-sm tabular-nums">{st.signatures.toLocaleString('fr-FR')}</p>
+        <p class="mt-1 font-mono text-sm tabular-nums">{formatNumber(st.signatures)}</p>
         <p class="text-[11px] text-muted">
           {#if !st.feed_configured}
-            Flux MalwareBazaar : clé abuse.ch à configurer
+            {t('feed_missing_key')}
           {:else if st.signatures_updated_at}
-            Mises à jour le {formatDate(st.signatures_updated_at)}
+            {t('feed_updated', { d: formatDate(st.signatures_updated_at) })}
           {:else}
-            Jamais mises à jour
+            {t('feed_never')}
           {/if}
         </p>
         {#if st.feed_error}<p class="text-[11px] text-off">{st.feed_error}</p>{/if}
@@ -211,7 +214,7 @@
     {#if notice}
       <p role="alert" class="text-off">{notice}</p>
     {:else}
-      <p class="text-muted">Pause et désactivation demandent une confirmation administrateur.</p>
+      <p class="text-muted">{t('admin_footer')}</p>
     {/if}
   </footer>
 </div>

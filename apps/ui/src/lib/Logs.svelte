@@ -2,7 +2,8 @@
   import { invoke } from '@tauri-apps/api/core'
   import { save } from '@tauri-apps/plugin-dialog'
   import { onMount } from 'svelte'
-  import { asError, formatDate, rpc, type LogEntry } from './api'
+  import { formatDate, rpc, type LogEntry } from './api'
+  import { errorText, t } from './i18n.svelte'
 
   let entries = $state<LogEntry[] | null>(null)
   let notice = $state('')
@@ -31,35 +32,38 @@
     if (!path) return
     try {
       await invoke('export_logs', { format, path })
-      notice = `Journal exporté vers ${path}`
+      notice = t('exported_to', { p: path })
     } catch (e) {
-      notice = asError(e).message
+      notice = errorText(e)
     }
   }
 
-  const kinds: Record<string, [string, string]> = {
-    threat_detected: ['Menace', 'text-off border-off/40'],
-    quarantine_failed: ['Échec', 'text-off border-off/40'],
-    quarantined: ['Quarantaine', 'text-pause border-pause/40'],
-    restored: ['Restauré', 'text-active border-active/40'],
-    deleted: ['Supprimé', 'text-muted border-edge'],
-    scan_started: ['Scan', 'text-muted border-edge'],
-    scan_finished: ['Scan', 'text-safe border-safe/40'],
-    state_changed: ['Protection', 'text-pause border-pause/40'],
-    service_started: ['Service', 'text-muted border-edge'],
-    realtime_started: ['Temps réel', 'text-safe border-safe/40'],
-    process_blocked: ['Processus', 'text-off border-off/40'],
-    game_mode: ['Mode Jeu', 'text-pause border-pause/40'],
-    signatures_updated: ['Signatures', 'text-active border-active/40'],
-    signatures_update_failed: ['Signatures', 'text-off border-off/40'],
-    feed_key_changed: ['Signatures', 'text-muted border-edge'],
-  }
-  const badge = (k: string) => kinds[k] ?? [k, 'text-muted border-edge']
+  // Event kind -> [badge label key, badge colours].
+  const kinds = {
+    threat_detected: ['ev_threat_detected', 'text-off border-off/40'],
+    quarantine_failed: ['ev_quarantine_failed', 'text-off border-off/40'],
+    quarantined: ['ev_quarantined', 'text-pause border-pause/40'],
+    restored: ['ev_restored', 'text-active border-active/40'],
+    deleted: ['ev_deleted', 'text-muted border-edge'],
+    scan_started: ['ev_scan', 'text-muted border-edge'],
+    scan_finished: ['ev_scan', 'text-safe border-safe/40'],
+    state_changed: ['ev_state_changed', 'text-pause border-pause/40'],
+    service_started: ['ev_service_started', 'text-muted border-edge'],
+    realtime_started: ['ev_realtime_started', 'text-safe border-safe/40'],
+    process_blocked: ['ev_process_blocked', 'text-off border-off/40'],
+    game_mode: ['ev_game_mode', 'text-pause border-pause/40'],
+    signatures_updated: ['ev_signatures', 'text-active border-active/40'],
+    signatures_update_failed: ['ev_signatures', 'text-off border-off/40'],
+    feed_key_changed: ['ev_signatures', 'text-muted border-edge'],
+    allowlist_removed: ['ev_allowlist_removed', 'text-pause border-pause/40'],
+  } as const
+  const badge = (k: string): [string, string] =>
+    k in kinds ? [t(kinds[k as keyof typeof kinds][0]), kinds[k as keyof typeof kinds][1]] : [k, 'text-muted border-edge']
 </script>
 
 <div class="mx-auto flex max-w-3xl flex-col gap-5">
   <div class="flex items-center justify-between">
-    <h2 class="text-lg font-semibold tracking-wide">Journaux</h2>
+    <h2 class="text-lg font-semibold tracking-wide">{t('logs_title')}</h2>
     <div class="flex gap-2">
       {#each ['csv', 'json'] as const as f (f)}
         <button
@@ -67,7 +71,7 @@
           onclick={() => exportAs(f)}
           class="rounded-lg border border-edge bg-surface px-3 py-1.5 text-xs transition hover:border-active hover:text-active focus-visible:outline-2 focus-visible:outline-active"
         >
-          Exporter {f.toUpperCase()}
+          {t('export', { f: f.toUpperCase() })}
         </button>
       {/each}
     </div>
@@ -76,9 +80,9 @@
   {#if notice}<p role="status" class="text-xs text-muted">{notice}</p>{/if}
 
   {#if entries === null}
-    <p class="text-sm text-muted">Service injoignable.</p>
+    <p class="text-sm text-muted">{t('service_unreachable')}</p>
   {:else if entries.length === 0}
-    <p class="text-sm text-muted">Aucun événement.</p>
+    <p class="text-sm text-muted">{t('no_events')}</p>
   {:else}
     <ol class="flex flex-col divide-y divide-edge rounded-xl border border-edge bg-surface">
       {#each entries as e (e.id)}

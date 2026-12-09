@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 const NONCE: usize = 12;
 
+/// Encrypted quarantine storage: one AES-256-GCM file per item, key sealed with machine DPAPI.
 pub struct Vault {
     dir: PathBuf,
     cipher: Aes256Gcm,
@@ -27,6 +28,7 @@ fn invalid(msg: &str) -> io::Error {
 }
 
 impl Vault {
+    /// Opens the vault, creating its key on first use (never regenerated if unreadable).
     pub fn open(dir: PathBuf, key_file: &Path) -> io::Result<Self> {
         let key = match fs::read(key_file) {
             Ok(sealed) => {
@@ -71,6 +73,7 @@ impl Vault {
         Ok(id)
     }
 
+    /// Decrypts an item.
     pub fn load(&self, id: &str) -> io::Result<Vec<u8>> {
         let raw = fs::read(self.item_path(id)?)?;
         if raw.len() < NONCE {
@@ -82,6 +85,7 @@ impl Vault {
             .map_err(|_| invalid("élément de quarantaine altéré ou clé différente"))
     }
 
+    /// Deletes an item file.
     pub fn remove(&self, id: &str) -> io::Result<()> {
         match fs::remove_file(self.item_path(id)?) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),

@@ -74,6 +74,7 @@ impl Inner {
     }
 }
 
+/// Game mode state shared by the pipe server and the process monitor.
 #[derive(Default)]
 pub struct GameMode {
     inner: Mutex<Inner>,

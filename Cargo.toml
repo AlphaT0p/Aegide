@@ -1,3 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/ui/src-tauri"]
+
+# Line tables keep backtraces readable at a fraction of full debug info disk usage.
+[profile.dev]
+debug = "line-tables-only"

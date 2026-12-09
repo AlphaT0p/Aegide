@@ -16,6 +16,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_GENERIC_READ, FILE_WRITE_DATA, SECURITY_IDENTIFICATION,
 };
 
+/// Named pipe served by the Aegide service.
 pub const PIPE_NAME: &str = r"\\.\pipe\aegide";
 
 /// Development: `AEGIDE_PIPE=\\.\pipe\aegide-dev` runs a console engine and its clients
@@ -40,6 +41,7 @@ pub const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
 /// Pause length bounds, in minutes.
 pub const PAUSE_MINUTES: std::ops::RangeInclusive<u32> = 1..=1440;
 
+/// Protection state of the service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -64,6 +66,7 @@ impl Target {
     }
 }
 
+/// What a scan covers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScanKind {
@@ -73,6 +76,7 @@ pub enum ScanKind {
 }
 
 impl ScanKind {
+    /// French label, used in the event log.
     pub fn label(&self) -> &'static str {
         match self {
             ScanKind::Quick => "rapide",
@@ -82,6 +86,7 @@ impl ScanKind {
     }
 }
 
+/// Event log export format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportFormat {
@@ -99,14 +104,16 @@ pub enum GameModeSetting {
     Off,
 }
 
+/// Game mode as reported in `Status`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct GameModeStatus {
     pub active: bool,
     pub setting: GameModeSetting,
-    /// Why it is active: "plein écran", a game process name, "forcé".
+    /// Why it is active, shown as is: fullscreen app, a game process name, or forced.
     pub reason: Option<String>,
 }
 
+/// Every request a client can send; `method` and `params` on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum Call {
@@ -131,6 +138,9 @@ pub enum Call {
     UpdateSignatures,
     /// abuse.ch Auth-Key for the MalwareBazaar feed (empty string removes it).
     SetFeedKey { key: String },
+    /// Hashes trusted after a restore: never reported again.
+    ListAllowlist,
+    RemoveAllowlist { sha256: String },
 }
 
 impl Call {
@@ -138,12 +148,16 @@ impl Call {
     pub fn requires_admin(&self) -> bool {
         match self {
             Call::SetState(t) => t.lowers_protection(),
-            Call::RestoreQuarantine { .. } | Call::DeleteQuarantine { .. } | Call::SetFeedKey { .. } => true,
+            Call::RestoreQuarantine { .. }
+            | Call::DeleteQuarantine { .. }
+            | Call::SetFeedKey { .. }
+            | Call::RemoveAllowlist { .. } => true,
             _ => false,
         }
     }
 }
 
+/// One request line: an id echoed in the response, and the call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub id: u64,
@@ -151,6 +165,7 @@ pub struct Request {
     pub call: Call,
 }
 
+/// Service status shown on the dashboard.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub state: State,
@@ -171,6 +186,7 @@ pub struct Status {
     pub game_mode: GameModeStatus,
 }
 
+/// How a scan ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScanOutcome {
@@ -179,6 +195,7 @@ pub enum ScanOutcome {
     Failed,
 }
 
+/// A detection made by a scan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Threat {
     pub path: String,
@@ -190,6 +207,7 @@ pub struct Threat {
     pub error: Option<String>,
 }
 
+/// Progress of the running scan, or the result of the last one.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ScanStatus {
     pub running: bool,
@@ -211,6 +229,7 @@ pub struct ScanStatus {
     pub error: Option<String>,
 }
 
+/// A file held, encrypted, in quarantine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuarantineItem {
     pub id: String,
@@ -221,6 +240,16 @@ pub struct QuarantineItem {
     pub quarantined_at: i64,
 }
 
+/// A trusted file hash. `path` and `threat` are those of the restored file, when known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowlistItem {
+    pub sha256: String,
+    pub path: Option<String>,
+    pub threat: Option<String>,
+    pub added_at: i64,
+}
+
+/// One event of the log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
     pub id: i64,
@@ -231,6 +260,7 @@ pub struct LogEntry {
     pub path: Option<String>,
 }
 
+/// Machine-readable error, so clients can react (e.g. elevate on `AdminRequired`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -244,12 +274,14 @@ pub enum ErrorCode {
     Failed,
 }
 
+/// Error returned by the service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcError {
     pub code: ErrorCode,
     pub message: String,
 }
 
+/// Either a result or an error, flattened into the response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -257,6 +289,7 @@ pub enum Outcome {
     Error(RpcError),
 }
 
+/// One response line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Response {
     pub id: u64,
@@ -264,6 +297,7 @@ pub struct Response {
     pub outcome: Outcome,
 }
 
+/// Failure seen by a client.
 #[derive(Debug)]
 pub enum ClientError {
     /// The pipe does not exist: the service is not running.
@@ -396,6 +430,8 @@ mod tests {
         assert!(!Call::ListQuarantine.requires_admin());
         assert!(!Call::ExportLogs { format: ExportFormat::Json }.requires_admin());
         assert!(Call::SetFeedKey { key: "k".into() }.requires_admin());
+        assert!(Call::RemoveAllowlist { sha256: "ab".into() }.requires_admin());
+        assert!(!Call::ListAllowlist.requires_admin());
         assert!(!Call::SetGameMode { mode: GameModeSetting::On }.requires_admin());
         assert!(!Call::ReportFullscreen { active: true }.requires_admin());
     }
