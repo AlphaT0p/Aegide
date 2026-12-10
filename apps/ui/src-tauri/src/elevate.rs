@@ -30,6 +30,8 @@ fn cli_args(call: &Call) -> Result<String, UiError> {
         Call::RestoreQuarantine { id } => format!("--restore {}", hex_id(id)?),
         Call::DeleteQuarantine { id } => format!("--delete {}", hex_id(id)?),
         Call::RemoveAllowlist { sha256 } => format!("--unallow {}", hex_id(sha256)?),
+        Call::ResumeProcess { pid } => format!("--resume {pid}"),
+        Call::KillQuarantine { pid } => format!("--kill-quarantine {pid}"),
         _ => return Err(UiError::new("error", "action sans élévation possible")),
     })
 }
@@ -91,5 +93,7 @@ mod tests {
         assert!(cli_args(&Call::DeleteQuarantine { id: "ab & calc".into() }).is_err());
         assert!(cli_args(&Call::GetStatus).is_err());
         assert_eq!(cli_args(&Call::RemoveAllowlist { sha256: "ab".into() }).unwrap(), "--unallow ab");
+        assert_eq!(cli_args(&Call::ResumeProcess { pid: 42 }).unwrap(), "--resume 42");
+        assert_eq!(cli_args(&Call::KillQuarantine { pid: 7 }).unwrap(), "--kill-quarantine 7");
     }
 }

@@ -78,6 +78,11 @@ fn run() {
                 "quarantined" => toast(tr("Menace neutralisée", "Threat neutralized"), &body(&e)),
                 "behavior_critical" if gaming => held.push(e),
                 "behavior_critical" => toast(tr("Comportement dangereux détecté", "Dangerous behavior detected"), &body(&e)),
+                "process_frozen_pending" if gaming => held.push(e),
+                "process_frozen_pending" => toast(
+                    tr("Processus gelé : votre décision", "Process frozen: your decision"),
+                    &format!("{}\n{}", e.message, tr("Aegide > Comportement : Reprendre ou Terminer.", "Aegide > Behavior: Resume or Kill.")),
+                ),
                 _ => {}
             }
         }

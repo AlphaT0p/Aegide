@@ -208,6 +208,14 @@
         </p>
         {#if st.feed_error}<p class="text-[11px] text-off">{st.feed_error}</p>{/if}
       </div>
+      <div class="col-span-2 flex items-center justify-between rounded-xl border border-edge bg-surface p-3">
+        <p class="text-muted">{t('shield')}</p>
+        {#if st.ransomware_shield && st.state === 'active'}
+          <p class="text-safe">{t('shield_on', { n: st.canaries })}</p>
+        {:else}
+          <p class="text-off">{t('shield_off')}</p>
+        {/if}
+      </div>
     </section>
   {/if}
 

@@ -1,6 +1,8 @@
 //! Aegide scan engine: SHA-256 signatures, YARA-X rules, hash cache, encrypted quarantine,
 //! allowlist, event log and behavior alerts.
 
+/// Anti-ransomware primitives: canary files, entropy, burst detection.
+pub mod ransomware;
 /// File enumeration (scan roots, directory walker) and streaming SHA-256.
 pub mod scan;
 /// Memory-mapped signature database (sorted SHA-256 hashes, binary search).

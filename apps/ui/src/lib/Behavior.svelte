@@ -1,18 +1,37 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { formatDate, rpc, shortPath, type BehaviorAlert } from './api'
+  import { formatDate, rpc, shortPath, type BehaviorAlert, type FrozenProcess } from './api'
   import { errorText, ruleLabel, t } from './i18n.svelte'
 
   let alerts = $state<BehaviorAlert[] | null>(null)
+  let frozen = $state<FrozenProcess[]>([])
   let notice = $state('')
+  let busy = $state<number | null>(null)
 
   async function load() {
     try {
-      alerts = await rpc<BehaviorAlert[]>('list_behavior_alerts', { limit: 100 })
-      notice = ''
+      ;[alerts, frozen] = await Promise.all([
+        rpc<BehaviorAlert[]>('list_behavior_alerts', { limit: 100 }),
+        rpc<FrozenProcess[]>('list_frozen'),
+      ])
     } catch (e) {
       alerts = null
       notice = errorText(e)
+    }
+  }
+
+  /** Admin-only: a UAC prompt appears, the promise resolves once it is done. */
+  async function act(f: FrozenProcess, method: 'resume_process' | 'kill_quarantine') {
+    busy = f.pid
+    notice = ''
+    try {
+      await rpc(method, { pid: f.pid })
+      notice = t(method === 'resume_process' ? 'resumed_msg' : 'killed_msg', { n: f.alert.name })
+    } catch (e) {
+      notice = errorText(e)
+    } finally {
+      busy = null
+      await load()
     }
   }
 
@@ -33,7 +52,63 @@
   </div>
   <p class="text-[11px] text-muted">{t('behavior_legend')}</p>
 
-  {#if notice}<p role="status" class="text-xs text-off">{notice}</p>{/if}
+  {#if notice}<p role="status" class="text-xs text-muted">{notice}</p>{/if}
+
+  {#if frozen.length}
+    <section class="flex flex-col gap-3" aria-labelledby="frozen-title">
+      <div class="flex items-baseline justify-between">
+        <h3 id="frozen-title" class="text-sm font-semibold tracking-wide text-active">{t('frozen_title')}</h3>
+        <span class="text-xs text-muted">{t('frozen_sub')}</span>
+      </div>
+      <ul class="flex flex-col gap-3">
+        {#each frozen as f (f.pid)}
+          <li
+            class="flex flex-col gap-3 rounded-xl border border-active/60 bg-active/5 p-4 shadow-[0_0_20px_-10px_var(--color-active)]"
+          >
+            <div class="flex items-center gap-3">
+              <span class="rounded border border-active px-2 py-0.5 text-[10px] font-semibold tracking-[0.25em] text-active">
+                {t('frozen_badge')}
+              </span>
+              <span class="font-mono text-lg font-semibold text-off tabular-nums">{f.alert.score}</span>
+              <span class="min-w-0 truncate font-mono text-sm" title={f.alert.chain.join(' → ')}>{f.alert.chain.join(' → ')}</span>
+            </div>
+            <p class="font-mono text-[11px] text-muted tabular-nums">
+              {t('frozen_since', { d: formatDate(f.frozen_at) })} · {t('pid', { n: f.pid })}
+              {#if f.alert.path}· <span title={f.alert.path}>{shortPath(f.alert.path, 70)}</span>{/if}
+            </p>
+            <ul class="flex flex-col gap-1 text-xs">
+              {#each f.alert.reasons as r (r.rule + r.evidence)}
+                <li class="flex gap-2">
+                  <span class="w-10 shrink-0 text-right font-mono text-off tabular-nums">+{r.points}</span>
+                  <span class="shrink-0">{ruleLabel(r.rule)}</span>
+                  <code class="min-w-0 truncate font-mono text-[11px] text-muted" title={r.evidence}>{r.evidence}</code>
+                </li>
+              {/each}
+            </ul>
+            <div class="flex gap-2">
+              <button
+                type="button"
+                disabled={busy !== null}
+                onclick={() => act(f, 'resume_process')}
+                class="rounded-lg border border-edge px-3 py-1.5 text-xs transition enabled:hover:border-pause enabled:hover:text-pause focus-visible:outline-2 focus-visible:outline-pause disabled:opacity-40"
+              >
+                {t('resume')}
+              </button>
+              <button
+                type="button"
+                disabled={busy !== null}
+                onclick={() => act(f, 'kill_quarantine')}
+                class="rounded-lg border border-off/60 bg-off/10 px-3 py-1.5 text-xs text-off transition enabled:hover:bg-off/20 focus-visible:outline-2 focus-visible:outline-off disabled:opacity-40"
+              >
+                {t('kill_quarantine')}
+              </button>
+            </div>
+          </li>
+        {/each}
+      </ul>
+      <p class="text-[11px] text-muted">{t('frozen_footer')}</p>
+    </section>
+  {/if}
 
   {#if alerts === null}
     <p class="text-sm text-muted">{t('service_unreachable')}</p>

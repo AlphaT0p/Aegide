@@ -16,6 +16,8 @@ export type Status = {
   feed_error: string | null
   game_mode: { active: boolean; setting: GameModeSetting; reason: string | null }
   yara_rules: number
+  ransomware_shield: boolean
+  canaries: number
 }
 export type Target = { state: 'active' } | { state: 'paused'; minutes: number } | { state: 'disabled' }
 export type ScanKind = { kind: 'quick' } | { kind: 'full' } | { kind: 'custom'; path: string }
@@ -63,6 +65,7 @@ export type BehaviorAlert = {
   critical: boolean
   reasons: BehaviorReason[]
 }
+export type FrozenProcess = { pid: number; started: number; frozen_at: number; alert: BehaviorAlert }
 export type LogEntry = { id: number; ts: number; kind: string; message: string; path: string | null }
 export type UiError = { code: string; message: string }
 

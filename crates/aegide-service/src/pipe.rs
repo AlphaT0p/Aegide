@@ -138,7 +138,7 @@ fn dispatch(line: &str, pipe: &File, core: &Arc<Core>) -> Response {
         Err(e) => return error_response(0, ErrorCode::BadRequest, format!("requête invalide : {e}")),
     };
     if req.call.requires_admin() && !client_is_admin(pipe.as_raw_handle()) {
-        let msg = "Cette action (baisser la protection, restaurer ou supprimer un fichier en quarantaine) \
+        let msg = "Cette action (baisser la protection, gérer la quarantaine ou un processus gelé) \
                    nécessite les droits administrateur.";
         return error_response(req.id, ErrorCode::AdminRequired, msg.into());
     }
@@ -208,12 +208,21 @@ fn handle(call: Call, core: &Arc<Core>) -> Result<Value, RpcError> {
         Call::ListQuarantine => json(engine.list_quarantine().map_err(engine_error)?),
         Call::RestoreQuarantine { id } => json(engine.restore(&id).map_err(engine_error)?),
         Call::DeleteQuarantine { id } => json(engine.delete_quarantined(&id).map_err(engine_error)?),
+        Call::ListFrozen => json(core.frozen.list()),
+        Call::ResumeProcess { pid } => json(crate::freeze::resume(core, pid).map_err(failed)?),
+        Call::KillQuarantine { pid } => {
+            json(crate::freeze::kill_and_quarantine(core, pid, "Comportement.Critique").map_err(failed)?)
+        }
         Call::ListBehaviorAlerts { limit } => json(engine.behavior_alerts(limit).map_err(engine_error)?),
         Call::ListAllowlist => json(engine.list_allowlist().map_err(engine_error)?),
         Call::RemoveAllowlist { sha256 } => json(engine.remove_allowlist(&sha256).map_err(engine_error)?),
         Call::GetLogs { limit, after_id } => json(engine.logs(limit, after_id).map_err(engine_error)?),
         Call::ExportLogs { format } => json(engine.export_logs(format).map_err(engine_error)?),
     }
+}
+
+fn failed(message: String) -> RpcError {
+    RpcError { code: ErrorCode::Failed, message }
 }
 
 fn json(v: impl Serialize) -> Result<Value, RpcError> {

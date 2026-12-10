@@ -114,24 +114,28 @@ fn system_drive() -> PathBuf {
 }
 
 /// Places malware usually lands or starts from, for every local user profile.
+/// User profile folders (`<SystemDrive>\Users\*`, junctions skipped).
+// shortcut: profiles found by listing <SystemDrive>\Users; redirected folders
+// (OneDrive Desktop, profiles on another drive) are missed until we read ProfileList.
+pub fn user_profiles() -> Vec<PathBuf> {
+    let Ok(users) = fs::read_dir(system_drive().join("Users")) else { return Vec::new() };
+    users
+        .flatten()
+        .filter(|p| p.metadata().is_ok_and(|md| md.is_dir() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0))
+        .map(|p| p.path())
+        .collect()
+}
+
 pub fn quick_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    // shortcut: profiles found by listing <SystemDrive>\Users; redirected folders
-    // (OneDrive Desktop, profiles on another drive) are missed until we read ProfileList.
-    if let Ok(users) = fs::read_dir(system_drive().join("Users")) {
-        for profile in users.flatten() {
-            let Ok(md) = profile.metadata() else { continue };
-            if !md.is_dir() || md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                continue;
-            }
-            for sub in [
-                "Downloads",
-                "Desktop",
-                r"AppData\Local\Temp",
-                r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup",
-            ] {
-                roots.push(profile.path().join(sub));
-            }
+    for profile in user_profiles() {
+        for sub in [
+            "Downloads",
+            "Desktop",
+            r"AppData\Local\Temp",
+            r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup",
+        ] {
+            roots.push(profile.join(sub));
         }
     }
     if let Ok(pd) = std::env::var("ProgramData") {

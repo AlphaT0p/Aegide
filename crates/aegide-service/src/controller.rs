@@ -79,6 +79,8 @@ impl Controller {
             feed_error: None,
             game_mode: Default::default(),
             yara_rules: 0,
+            ransomware_shield: false,
+            canaries: 0,
         }
     }
 

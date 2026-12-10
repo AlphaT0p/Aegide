@@ -24,6 +24,15 @@ priority, never interrupts a game, and can always be fully turned off by an admi
   score from 0 to 100 per new process, with the exact evidence: Office or a browser
   spawning a shell, encoded or hidden PowerShell, download cradles, execution from Temp,
   shadow copy deletion, persistence. 40+ is logged and deep-scanned, 70+ raises an alert.
+- **Freeze & analyze**: a process scoring 70+ is suspended (`NtSuspendProcess`) while its
+  executable is deep-scanned. A known threat is killed and quarantined; anything else stays
+  frozen until you choose Resume or Kill & Quarantine (administrator approval). Windows'
+  critical processes, Windows binaries (unless they sabotage the system), Aegide itself,
+  games, launchers and anti-cheats are never frozen.
+- **Anti-ransomware shield**: hidden decoy files (canaries) in Desktop, Documents and
+  Pictures, and a watch for bursts of encrypted-looking writes (Shannon entropy > 7.5).
+  Either signal is a critical alert; a freshly started, uninstalled process writing heavily
+  at that moment is frozen.
 - **Game Mode**: detects fullscreen apps and known games automatically. Scans pause,
   signature downloads wait, and notifications are held until you stop playing.
 - **EcoQoS and background priority**: the engine runs with Windows' efficiency mode
@@ -147,7 +156,7 @@ Aegide uses its built-in signatures only.
 ## Command line
 
 `aegide-service --help` lists every command: `--status`, `--scan quick|full|<path>`,
-`--behavior`, `--quarantine`, `--restore <id>`, `--delete <id>`, `--allowlist`, `--unallow <sha256>`,
+`--behavior`, `--frozen`, `--resume <pid>`, `--kill-quarantine <pid>`, `--quarantine`, `--restore <id>`, `--delete <id>`, `--allowlist`, `--unallow <sha256>`,
 `--logs`, `--game-mode auto|on|off`, `--set-state active|disabled|pause:<minutes>`,
 `--install`, `--uninstall`.
 

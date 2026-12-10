@@ -3,8 +3,8 @@
 //! cache, so an unchanged file is never read twice. New processes are also placed in a
 //! process tree and scored by the behavior engine (`behavior.rs`).
 
-use crate::behavior::{self, Assessment, ProcNode, ProcessTree};
-use crate::{Core, apply_game_mode, game};
+use crate::behavior::{self, Assessment, Env, ProcNode, ProcessTree};
+use crate::{Core, apply_game_mode, freeze, game, shield};
 use aegide_engine::{Verdict, scan, win};
 use aegide_ipc::{BehaviorAlert, State};
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -29,7 +29,16 @@ fn protecting(core: &Core) -> bool {
     core.ctrl.status().state == State::Active
 }
 
-fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
+/// Work for the background analysis thread.
+pub enum Job {
+    /// Deep-scan these files (executable of a suspicious process, files on its command line).
+    Files(Vec<PathBuf>),
+    /// Deep-scan the executable of this frozen process, then kill it or wait for the user.
+    Decide(u32),
+}
+
+/// Starts a background-priority thread.
+pub fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     let started = std::thread::Builder::new().name(name.into()).spawn(move || {
         win::enter_background_mode();
         f()
@@ -39,8 +48,13 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// Starts the folder watchers and the process monitor (background priority threads).
+/// Starts the folder watchers, the process monitor and the anti-ransomware shield
+/// (background priority threads).
 pub fn start(core: Arc<Core>) {
+    let env = Arc::new(Env::current(&game::load_game_list(&core.data_dir)));
+    let jobs = analysis_worker(core.clone());
+    freeze::restore(&core);
+    shield::start(core.clone(), env.clone(), jobs.clone());
     let (tx, rx) = mpsc::channel::<PathBuf>();
     let mut watchers = Vec::new();
     // shortcut: folders are listed once at start; a profile created later is watched
@@ -70,7 +84,7 @@ pub fn start(core: Arc<Core>) {
         let _keep_alive = watchers;
         file_worker(&c, rx)
     });
-    spawn("realtime-procs", move || process_worker(core));
+    spawn("realtime-procs", move || process_worker(core, env, jobs));
 }
 
 fn file_worker(core: &Core, rx: Receiver<PathBuf>) {
@@ -107,11 +121,8 @@ fn file_worker(core: &Core, rx: Receiver<PathBuf>) {
     }
 }
 
-fn process_worker(core: Arc<Core>) {
+fn process_worker(core: Arc<Core>, env: Arc<Env>, jobs: Sender<Job>) {
     let games = game::load_game_list(&core.data_dir);
-    let env = behavior::Env::current(&games);
-    let deep = deep_scan_worker(core.clone());
-    let mut tree = ProcessTree::default();
     let mut seen: HashSet<u32> = HashSet::new();
     let mut tick = 0u32;
     loop {
@@ -133,16 +144,17 @@ fn process_worker(core: Arc<Core>) {
                 .collect();
             // Parents first, so a chain started within one poll is complete.
             fresh.sort_by_key(|n| n.started);
+            let mut tree = core.tree.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             for n in &fresh {
                 tree.insert(n.clone());
             }
             for n in &fresh {
                 let a = behavior::assess(n, tree.parent(n), &env);
-                react(&core, &tree, n, a, &deep);
+                react(&core, &tree, n, a, &jobs, &env);
             }
             seen = procs.iter().map(|p| p.0).collect();
         }
-        tree.retain_running(&procs.iter().map(|p| p.0).collect());
+        core.tree.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain_running(&procs.iter().map(|p| p.0).collect());
         std::thread::sleep(PROCESS_POLL);
     }
 }
@@ -169,7 +181,7 @@ fn inspect(core: &Core, pid: u32, ppid: u32, name: &str) -> Option<ProcNode> {
 /// and evidence, then the executable and the files on its command line are deep-scanned
 /// with YARA-X in the background. 70 and more (critical): same, as a high priority alert
 /// (the tray shows a notification, held during Game Mode), then `on_critical_behavior`.
-fn react(core: &Core, tree: &ProcessTree, node: &ProcNode, a: Assessment, deep: &Sender<Vec<PathBuf>>) {
+pub fn react(core: &Core, tree: &ProcessTree, node: &ProcNode, a: Assessment, jobs: &Sender<Job>, env: &Env) {
     if a.score < behavior::SUSPECT {
         return;
     }
@@ -202,24 +214,40 @@ fn react(core: &Core, tree: &ProcessTree, node: &ProcNode, a: Assessment, deep: 
     };
     let mut files: Vec<PathBuf> = path.into_iter().map(PathBuf::from).collect();
     files.extend(behavior::cmdline_paths(&node.cmdline).into_iter().map(PathBuf::from));
-    let _ = deep.send(files);
-    if critical {
-        on_critical_behavior(core, &alert);
+    if critical && on_critical_behavior(core, node, &alert, env) {
+        // Frozen: the decision scan covers the executable; the command line files still need one.
+        files.retain(|f| Some(f.to_string_lossy().as_ref()) != node_path(node));
+        let _ = jobs.send(Job::Decide(node.pid));
+    }
+    if !files.is_empty() {
+        let _ = jobs.send(Job::Files(files));
     }
 }
 
-/// Hook for Phase 3B: freezing the process tree (NtSuspendProcess) and the anti-ransomware
-/// shield will plug in here. Today a critical alert is logged, notified and deep-scanned only.
-fn on_critical_behavior(_core: &Core, _alert: &BehaviorAlert) {}
+fn node_path(node: &ProcNode) -> Option<&str> {
+    (!node.path.is_empty()).then_some(node.path.as_str())
+}
 
-/// One background thread for deep scans, so a burst of alerts never blocks process polling.
-fn deep_scan_worker(core: Arc<Core>) -> Sender<Vec<PathBuf>> {
-    let (tx, rx) = mpsc::channel::<Vec<PathBuf>>();
-    spawn("behavior-deep-scan", move || {
-        for files in rx {
-            for f in files {
-                if let Verdict::Malicious { name, sha256 } = core.engine.deep_check(&f) {
-                    core.engine.neutralize(&f, &name, &sha256, "comportement");
+/// Critical behavior (score 70+): freezes the process ("freeze & analyze") unless a guard
+/// forbids it. Returns true if it was frozen.
+fn on_critical_behavior(core: &Core, node: &ProcNode, alert: &BehaviorAlert, env: &Env) -> bool {
+    node.pid != 0 && freeze::freeze(core, node, alert, env)
+}
+
+/// One background thread for deep scans and freeze decisions, so a burst of alerts never
+/// blocks process polling.
+fn analysis_worker(core: Arc<Core>) -> Sender<Job> {
+    let (tx, rx) = mpsc::channel::<Job>();
+    spawn("behavior-analysis", move || {
+        for job in rx {
+            match job {
+                Job::Decide(pid) => freeze::decide(&core, pid),
+                Job::Files(files) => {
+                    for f in files {
+                        if let Verdict::Malicious { name, sha256 } = core.engine.deep_check(&f) {
+                            core.engine.neutralize(&f, &name, &sha256, "comportement");
+                        }
+                    }
                 }
             }
         }
@@ -227,7 +255,7 @@ fn deep_scan_worker(core: Arc<Core>) -> Sender<Vec<PathBuf>> {
     tx
 }
 
-mod process {
+pub(crate) mod process {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
@@ -237,9 +265,17 @@ mod process {
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+        GetProcessIoCounters, GetProcessTimes, IO_COUNTERS, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     };
+
+    // Undocumented but stable since Windows XP; not exposed by windows-sys.
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSuspendProcess(process: HANDLE) -> i32;
+        fn NtResumeProcess(process: HANDLE) -> i32;
+    }
 
     /// `ProcessCommandLineInformation` (Windows 8.1+): needs only PROCESS_QUERY_LIMITED_INFORMATION.
     const PROCESS_COMMAND_LINE_INFORMATION: i32 = 60;
@@ -270,6 +306,9 @@ mod process {
     /// its PID is reused meanwhile.
     pub struct Process(HANDLE);
 
+    // SAFETY: a process handle is a kernel object reference, usable from any thread.
+    unsafe impl Send for Process {}
+
     impl Process {
         /// Opens a process to read its image path and, if malicious, terminate it.
         pub fn open(pid: u32) -> Option<Self> {
@@ -277,7 +316,8 @@ mod process {
                 return None; // Idle and System
             }
             let h = unsafe {
-                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+                let full = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_SUSPEND_RESUME;
+                let h = OpenProcess(full, 0, pid);
                 if h.is_null() { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) } else { h }
             };
             (!h.is_null()).then_some(Self(h))
@@ -328,6 +368,22 @@ mod process {
                 return 0;
             }
             (u64::from(t[0].dwHighDateTime) << 32) | u64::from(t[0].dwLowDateTime)
+        }
+
+        /// Suspends every thread of the process.
+        pub fn suspend(&self) -> bool {
+            unsafe { NtSuspendProcess(self.0) >= 0 }
+        }
+
+        /// Undoes `suspend`.
+        pub fn resume(&self) -> bool {
+            unsafe { NtResumeProcess(self.0) >= 0 }
+        }
+
+        /// Total bytes written by the process since it started.
+        pub fn bytes_written(&self) -> Option<u64> {
+            let mut c: IO_COUNTERS = unsafe { std::mem::zeroed() };
+            (unsafe { GetProcessIoCounters(self.0, &mut c) } != 0).then_some(c.WriteTransferCount)
         }
 
         /// Kills the process and waits (5 s max) until it is gone.

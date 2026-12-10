@@ -59,6 +59,12 @@
     behavior_suspect: ['ev_behavior', 'text-pause border-pause/40'],
     behavior_critical: ['ev_behavior', 'text-off border-off/40'],
     yara_reloaded: ['ev_yara', 'text-active border-active/40'],
+    process_frozen: ['ev_frozen', 'text-active border-active/40'],
+    process_frozen_pending: ['ev_frozen', 'text-off border-off/40'],
+    process_resumed: ['ev_frozen', 'text-muted border-edge'],
+    freeze_skipped: ['ev_frozen', 'text-muted border-edge'],
+    freeze_failed: ['ev_frozen', 'text-off border-off/40'],
+    shield_started: ['ev_shield', 'text-safe border-safe/40'],
     yara_rule_error: ['ev_yara', 'text-off border-off/40'],
   } as const
   const badge = (k: string): [string, string] =>

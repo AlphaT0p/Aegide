@@ -91,8 +91,21 @@ impl Env {
         Self::new(&root, &pf, games)
     }
 
-    fn is_system(&self, path: &str) -> bool {
-        under(path, &self.system_root) && !under(path, &format!("{}\\temp", self.system_root))
+    /// A file of the Windows folder (its Temp excepted). Any case.
+    pub fn is_system(&self, path: &str) -> bool {
+        let path = path.to_lowercase();
+        under(&path, &self.system_root) && !under(&path, &format!("{}\\temp", self.system_root))
+    }
+
+    /// Installed under a Program Files folder (WindowsApps included). Any case.
+    pub fn is_installed(&self, path: &str) -> bool {
+        let path = path.to_lowercase();
+        self.program_files.iter().any(|pf| under(&path, pf))
+    }
+
+    /// Game launcher, anti-cheat or game of the Game Mode list. Any case.
+    pub fn is_exempt(&self, name: &str) -> bool {
+        self.exempt.contains(&name.to_lowercase())
     }
 
     /// A Windows or installed-program binary that is not a script host.

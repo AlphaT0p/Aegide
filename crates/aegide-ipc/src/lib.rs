@@ -143,6 +143,12 @@ pub enum Call {
     RemoveAllowlist { sha256: String },
     /// Behavior alerts (risk score 40 and above), most recent first.
     ListBehaviorAlerts { limit: u32 },
+    /// Processes suspended by Aegide, waiting for a decision.
+    ListFrozen,
+    /// Unfreezes a suspended process (admin).
+    ResumeProcess { pid: u32 },
+    /// Terminates a suspended process and quarantines its executable (admin).
+    KillQuarantine { pid: u32 },
 }
 
 impl Call {
@@ -153,7 +159,9 @@ impl Call {
             Call::RestoreQuarantine { .. }
             | Call::DeleteQuarantine { .. }
             | Call::SetFeedKey { .. }
-            | Call::RemoveAllowlist { .. } => true,
+            | Call::RemoveAllowlist { .. }
+            | Call::ResumeProcess { .. }
+            | Call::KillQuarantine { .. } => true,
             _ => false,
         }
     }
@@ -189,6 +197,12 @@ pub struct Status {
     /// Compiled YARA-X rules (built-in and custom).
     #[serde(default)]
     pub yara_rules: u64,
+    /// Anti-ransomware shield watching user folders (canaries and encryption bursts).
+    #[serde(default)]
+    pub ransomware_shield: bool,
+    /// Canary files currently in place.
+    #[serde(default)]
+    pub canaries: u32,
 }
 
 /// How a scan ended.
@@ -283,6 +297,16 @@ pub struct BehaviorAlert {
     pub score: u8,
     pub critical: bool,
     pub reasons: Vec<BehaviorReason>,
+}
+
+/// A process suspended by Aegide (critical behavior), waiting for a user decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenProcess {
+    pub pid: u32,
+    /// Creation time (FILETIME): tells this process from a later one reusing its PID.
+    pub started: u64,
+    pub frozen_at: i64,
+    pub alert: BehaviorAlert,
 }
 
 /// One event of the log.
@@ -434,6 +458,7 @@ mod tests {
             Call::SetGameMode { mode: GameModeSetting::Auto },
             json!({"method":"set_game_mode","params":{"mode":"auto"}}),
         );
+        roundtrip(Call::ResumeProcess { pid: 42 }, json!({"method":"resume_process","params":{"pid":42}}));
         roundtrip(Call::ListBehaviorAlerts { limit: 50 }, json!({"method":"list_behavior_alerts","params":{"limit":50}}));
         // Phase 1 clients send no after_id.
         let old: Request = serde_json::from_value(json!({"id":1,"method":"get_logs","params":{"limit":5}})).unwrap();
@@ -470,6 +495,9 @@ mod tests {
         assert!(Call::RemoveAllowlist { sha256: "ab".into() }.requires_admin());
         assert!(!Call::ListAllowlist.requires_admin());
         assert!(!Call::ListBehaviorAlerts { limit: 10 }.requires_admin());
+        assert!(!Call::ListFrozen.requires_admin());
+        assert!(Call::ResumeProcess { pid: 1 }.requires_admin());
+        assert!(Call::KillQuarantine { pid: 1 }.requires_admin());
         assert!(!Call::SetGameMode { mode: GameModeSetting::On }.requires_admin());
         assert!(!Call::ReportFullscreen { active: true }.requires_admin());
     }
