@@ -1,9 +1,7 @@
 <script lang="ts">
   import { getVersion } from '@tauri-apps/api/app'
   import { invoke } from '@tauri-apps/api/core'
-  import { ask } from '@tauri-apps/plugin-dialog'
-  import { relaunch } from '@tauri-apps/plugin-process'
-  import { check } from '@tauri-apps/plugin-updater'
+  import { listen } from '@tauri-apps/api/event'
   import { onMount } from 'svelte'
   import Behavior from './lib/Behavior.svelte'
   import Network from './lib/Network.svelte'
@@ -14,48 +12,75 @@
   import { errorText, i18n, setLang, t, type Lang } from './lib/i18n.svelte'
   import { service, startPolling } from './lib/service.svelte'
 
+  type UpdateState =
+    | { kind: 'idle' | 'checking' | 'installing' | 'no_release' }
+    | { kind: 'downloading'; percent: number }
+    | { kind: 'up_to_date' | 'ready'; version: string }
+    | { kind: 'error'; message: string }
+  type Prefs = { auto_update: boolean; autostart: boolean }
+
   type Page = 'dashboard' | 'scan' | 'behavior' | 'network' | 'quarantine' | 'logs'
   let page = $state<Page>('dashboard')
   let appVersion = $state('')
-  let update = $state({ busy: false, msg: '' })
+  let note = $state('')
+  // Driven by the tray process (src-tauri/src/update.rs), which also checks in the background.
+  let upd = $state<UpdateState>({ kind: 'idle' })
+  let prefs = $state<Prefs | null>(null)
 
   onMount(() => {
     getVersion().then((v) => (appVersion = v)).catch(() => {})
-    return startPolling()
+    invoke<UpdateState>('update_state').then((s) => (upd = s)).catch(() => {})
+    invoke<Prefs>('get_prefs').then((p) => (prefs = p)).catch(() => {})
+    const unlisten = listen<UpdateState>('update-state', (e) => (upd = e.payload))
+    const stop = startPolling()
+    return () => {
+      stop()
+      unlisten.then((f) => f())
+    }
+  })
+
+  const updBusy = $derived(upd.kind === 'checking' || upd.kind === 'downloading' || upd.kind === 'installing')
+  const updLabel = $derived.by(() => {
+    switch (upd.kind) {
+      case 'checking':
+        return t('update_searching')
+      case 'downloading':
+        return t('update_downloading', { p: upd.percent })
+      case 'installing':
+        return t('update_installing')
+      case 'up_to_date':
+        return t('update_latest', { v: upd.version })
+      case 'no_release':
+        return t('update_none_published')
+      case 'error':
+        return t('update_error')
+      case 'ready':
+        return t('update_install', { v: upd.version })
+      default:
+        return t('check_updates')
+    }
   })
 
   async function checkUpdates() {
-    update = { busy: true, msg: t('update_searching') }
+    note = ''
+    await invoke('check_updates').catch((e) => (note = errorText(e)))
+  }
+
+  async function setPref(cmd: 'set_auto_update' | 'set_autostart', on: boolean) {
+    note = ''
     try {
-      const u = await check()
-      if (!u) {
-        update = { busy: false, msg: t('update_latest', { v: appVersion }) }
-        return
-      }
-      const ok = await ask(t('update_ask', { v: u.version }), { title: t('update_title'), kind: 'info' })
-      if (!ok) {
-        update = { busy: false, msg: t('update_available', { v: u.version }) }
-        return
-      }
-      update = { busy: true, msg: t('update_downloading') }
-      await u.downloadAndInstall()
-      await relaunch()
+      prefs = await invoke<Prefs>(cmd, { on })
     } catch (e) {
-      // tauri-plugin-updater: HTTP 404 on latest.json gives ReleaseNotFound
-      // ("Could not fetch a valid release JSON"); other errors are network/TLS/signature.
-      const text = String(e)
-      update = text.includes('valid release JSON')
-        ? { busy: false, msg: t('update_none_published') }
-        : { busy: false, msg: t('update_network_error', { e: text }) }
+      note = String(e)
     }
   }
 
   async function testNotification() {
     try {
       await invoke('test_notification', { title: t('test_notification_title'), body: t('test_notification_body') })
-      update = { busy: false, msg: t('test_notification_sent') }
+      note = t('test_notification_sent')
     } catch (e) {
-      update = { busy: false, msg: errorText(e) }
+      note = errorText(e)
     }
   }
 
@@ -142,12 +167,27 @@
       </div>
       <button
         type="button"
-        disabled={update.busy}
+        disabled={updBusy}
         onclick={checkUpdates}
-        class="rounded-lg border border-edge px-2 py-1.5 text-left font-sans text-xs text-text transition enabled:hover:border-active enabled:hover:text-active focus-visible:outline-2 focus-visible:outline-active disabled:opacity-50"
+        aria-live="polite"
+        title={upd.kind === 'error' ? upd.message : undefined}
+        class="rounded-lg border border-edge px-2 py-1.5 text-left font-sans text-xs text-text tabular-nums transition enabled:hover:border-active enabled:hover:text-active focus-visible:outline-2 focus-visible:outline-active disabled:opacity-50"
       >
-        {t('check_updates')}
+        {updLabel}
       </button>
+      {#if prefs}
+        {#each [{ cmd: 'set_auto_update', label: 'auto_updates', on: prefs.auto_update }, { cmd: 'set_autostart', label: 'autostart', on: prefs.autostart }] as const as p (p.cmd)}
+          <label class="flex cursor-pointer items-center gap-2 font-sans text-[11px] text-muted hover:text-text">
+            <input
+              type="checkbox"
+              checked={p.on}
+              onchange={(e) => setPref(p.cmd, e.currentTarget.checked)}
+              class="accent-(--color-active) focus-visible:outline-2 focus-visible:outline-active"
+            />
+            {t(p.label)}
+          </label>
+        {/each}
+      {/if}
       <button
         type="button"
         onclick={testNotification}
@@ -155,7 +195,7 @@
       >
         {t('test_notification')}
       </button>
-      {#if update.msg}<p aria-live="polite">{update.msg}</p>{/if}
+      {#if note}<p aria-live="polite">{note}</p>{/if}
     </div>
   </nav>
 

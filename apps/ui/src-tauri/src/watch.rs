@@ -11,7 +11,7 @@ const TICK: Duration = Duration::from_secs(3);
 
 /// AppUserModelID the installer sets on the Start menu shortcut (= tauri.conf `identifier`).
 /// Windows only shows toasts for an AUMID registered by such a shortcut.
-const APP_ID: &str = "fr.aegide.app";
+pub const APP_ID: &str = "fr.aegide.app";
 
 /// UI language for tray-side texts: the OS language until the dashboard sets it.
 static FRENCH: AtomicBool = AtomicBool::new(false);

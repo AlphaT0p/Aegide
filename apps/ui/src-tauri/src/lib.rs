@@ -1,8 +1,10 @@
 //! Aegide dashboard and tray (Tauri v2). Every protection action goes through the
 //! service's named pipe; admin-only calls are replayed through UAC (see `elevate`).
-//! Closing the window frees its WebView; the tray process stays for notifications.
+//! Closing the window frees its WebView; the tray process stays for notifications and
+//! updates. Started with `--minimized` (Windows logon), only the tray is created.
 
 mod elevate;
+mod update;
 mod watch;
 
 use aegide_ipc::{Call, ClientError, ErrorCode, ExportFormat};
@@ -91,6 +93,9 @@ fn set_language(lang: String) {
     watch::set_french(lang == "fr");
 }
 
+/// Argument the logon entry starts the UI with.
+const MINIMIZED: &str = "--minimized";
+
 /// Shows the dashboard, recreating its WebView if it was closed.
 fn open_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -115,11 +120,27 @@ fn open_main(app: &AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // First: a second launch (Start menu, toast) only opens this instance's window.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| open_main(app)))
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_process::init())
-        .invoke_handler(tauri::generate_handler![rpc, export_logs, test_notification, set_language])
+        // Value name "Aegide" under HKCU\...\Run: the uninstaller removes it (windows/hooks.nsh).
+        .plugin(tauri_plugin_autostart::Builder::new().app_name("Aegide").arg(MINIMIZED).build())
+        .manage(update::Updates::default())
+        .invoke_handler(tauri::generate_handler![
+            rpc,
+            export_logs,
+            test_notification,
+            set_language,
+            update::update_state,
+            update::check_updates,
+            update::get_prefs,
+            update::set_auto_update,
+            update::set_autostart
+        ])
         .setup(|app| {
             app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
+            update::init_autostart(app.handle());
+            update::start(app.handle().clone());
             watch::start(); // sets the OS language first, used by the tray menu below
             let open = MenuItem::with_id(app, "open", watch::tr("Ouvrir Aegide", "Open Aegide"), true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", watch::tr("Quitter l'interface", "Quit the interface"), true, None::<&str>)?;
@@ -145,7 +166,10 @@ pub fn run() {
                     }
                 })
                 .build(app)?;
-            open_main(app.handle());
+            // Logon start: tray only, no WebView (no RAM) until the user opens the dashboard.
+            if !std::env::args().any(|a| a == MINIMIZED) {
+                open_main(app.handle());
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

@@ -44,6 +44,12 @@ priority, never interrupts a game, and can always be fully turned off by an admi
 - **Game Mode**: detects fullscreen apps and known games automatically (forcing it on or off
   needs administrator approval; only Aegide's own UI may report a fullscreen app). Scans pause,
   signature downloads wait, and notifications are held until you stop playing.
+- **Tray at logon, auto-updates**: Aegide starts with Windows in the notification area only
+  (no dashboard WebView, so no RAM for it until you open it); toggle it with "Start with
+  Windows". Updates are checked on GitHub Releases 15 s after logon, then every 6 hours,
+  never during Game Mode. Signed updates download in the background and install in place;
+  with the window closed, a notification asks you to install (administrator approval).
+  "Auto-updates" turns the background checks off.
 - **EcoQoS and background priority**: the engine runs with Windows' efficiency mode
   (`PROCESS_MODE_BACKGROUND` + EcoQoS), so it uses spare cycles and efficient cores only.
 - **AES-256-GCM quarantine**: threats are encrypted at rest with a key sealed by machine
@@ -56,7 +62,7 @@ priority, never interrupts a game, and can always be fully turned off by an admi
 - **Fully disableable**: pause, disable, or set the registry kill switch
   `HKLM\SOFTWARE\Aegide\EmergencyDisable` (DWORD 1). Lowering protection needs admin rights.
 - **Bilingual interface**: English and French, following the Windows language by default.
-- **Tiny footprint**: a **~9 MB** installer (8.94 MiB for 0.4.0), signed auto-updates.
+- **Tiny footprint**: a **~9 MB** installer (9.06 MiB for 0.5.0), signed auto-updates.
 
 ## Screenshots
 
