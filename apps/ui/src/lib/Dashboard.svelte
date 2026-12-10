@@ -140,6 +140,12 @@
     </p>
   {/if}
 
+  {#if service.status && !service.status.feed_configured}
+    <p class="rounded-xl border border-pause/50 bg-pause/10 px-4 py-3 text-xs leading-relaxed text-pause" role="note">
+      {t('key_banner', { cmd: 'aegide-service --set-feed-key <KEY>' })}
+    </p>
+  {/if}
+
   <section class="grid grid-cols-2 gap-3" aria-label={t('state_label')}>
     {#each actions as a (a.label)}
       <button

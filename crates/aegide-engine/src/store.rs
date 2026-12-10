@@ -44,10 +44,10 @@ pub struct Store {
     conn: Mutex<Connection>,
 }
 
-/// A hashed file: (path, size, mtime, sha256, YARA generation it was found clean with,
+/// A hashed file: (path, size, mtime, NTFS change time, sha256, YARA generation it was found clean with,
 /// 0 if never matched). Unchanged files are never re-read: their hash is looked up again in
 /// the current signature database, and YARA runs again only when the rules changed.
-pub type CacheRow = (String, i64, i64, [u8; 32], i64);
+pub type CacheRow = (String, i64, i64, i64, [u8; 32], i64);
 
 /// Alerts kept in the database; older ones are pruned.
 const MAX_ALERTS: i64 = 1000;
@@ -63,6 +63,8 @@ impl Store {
         let _ = conn.execute_batch("ALTER TABLE allowlist ADD COLUMN path TEXT; ALTER TABLE allowlist ADD COLUMN threat TEXT;");
         // v0.4: YARA generation per cached file.
         let _ = conn.execute_batch("ALTER TABLE hash_cache ADD COLUMN yara INTEGER NOT NULL DEFAULT 0;");
+        // v0.4.1: NTFS change time in the key. Old rows keep 0, never match, and are rehashed once.
+        let _ = conn.execute_batch("ALTER TABLE hash_cache ADD COLUMN ctime INTEGER NOT NULL DEFAULT 0;");
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -71,12 +73,12 @@ impl Store {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Hash and YARA generation of an unchanged file (same path, size and modification time).
-    pub fn cached_hash(&self, path: &str, size: i64, mtime: i64) -> Option<([u8; 32], i64)> {
+    /// Hash and YARA generation of an unchanged file (same path, size, modification and change time).
+    pub fn cached_hash(&self, path: &str, size: i64, mtime: i64, ctime: i64) -> Option<([u8; 32], i64)> {
         self.db()
             .query_row(
-                "SELECT sha256, yara FROM hash_cache WHERE path = ?1 AND size = ?2 AND mtime = ?3",
-                params![path, size, mtime],
+                "SELECT sha256, yara FROM hash_cache WHERE path = ?1 AND size = ?2 AND mtime = ?3 AND ctime = ?4",
+                params![path, size, mtime, ctime],
                 |r| Ok((r.get::<_, [u8; 32]>(0)?, r.get::<_, i64>(1)?)),
             )
             .optional()
@@ -90,10 +92,10 @@ impl Store {
         let tx = db.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO hash_cache (path, size, mtime, sha256, yara) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT OR REPLACE INTO hash_cache (path, size, mtime, ctime, sha256, yara) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
-            for (path, size, mtime, hash, yara) in rows {
-                stmt.execute(params![path, size, mtime, hash, yara])?;
+            for (path, size, mtime, ctime, hash, yara) in rows {
+                stmt.execute(params![path, size, mtime, ctime, hash, yara])?;
             }
         }
         tx.commit()

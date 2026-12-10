@@ -57,6 +57,11 @@ const GAME_TOOLS: &[&str] = &[
     "eadesktop.exe", "eabackgroundservice.exe", "origin.exe", "upc.exe", "ubisoftconnect.exe",
     "galaxyclient.exe", "rockstarservice.exe", "launcher.exe", "gamingservices.exe", "xboxpcapp.exe",
 ];
+/// Folder names games install under outside Program Files (`D:\SteamLibrary`, `C:\Riot Games`...).
+const GAME_DIRS: &[&str] = &[
+    "\\steamlibrary\\", "\\steamapps\\", "\\riot games\\", "\\epic games\\", "\\xboxgames\\", "\\gog games\\",
+    "\\gog galaxy\\", "\\ubisoft\\", "\\ea games\\", "\\battle.net\\", "\\games\\",
+];
 const EXEC_EXTENSIONS: &[&str] =
     &[".exe", ".dll", ".scr", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".bat", ".cmd"];
 
@@ -103,9 +108,17 @@ impl Env {
         self.program_files.iter().any(|pf| under(&path, pf))
     }
 
-    /// Game launcher, anti-cheat or game of the Game Mode list. Any case.
-    pub fn is_exempt(&self, name: &str) -> bool {
-        self.exempt.contains(&name.to_lowercase())
+    /// Game launcher, anti-cheat or game of the Game Mode list, run from where games are
+    /// installed: Program Files, or a game library outside user profiles. A `steam.exe`
+    /// in Downloads or %TEMP% is not exempt.
+    // shortcut: any `\games\` folder outside C:\Users counts as a library (e.g. D:\Games);
+    // tighten to known launcher roots if fake game names show up there.
+    pub fn is_exempt(&self, p: &ProcNode) -> bool {
+        let path = p.path.to_lowercase();
+        let library = GAME_DIRS.iter().any(|d| path.contains(d)) && !path.contains("\\users\\");
+        self.exempt.contains(&p.name.to_lowercase())
+            && (self.is_installed(&path) || library)
+            && !in_user_drop_zone(&path)
     }
 
     /// A Windows or installed-program binary that is not a script host.
@@ -211,9 +224,9 @@ pub fn assess(proc: &ProcNode, parent: Option<&ProcNode>, env: &Env) -> Assessme
     if let Some(what) = sabotage(&norm) {
         a.add("system_sabotage", 60, what);
     }
-    let exempt =
-        env.exempt.contains(&name) || parent.is_some_and(|p| env.exempt.contains(&p.name.to_lowercase()));
-    if exempt {
+    // Explicit sabotage is scored in full, exempt or not.
+    let exempt = env.is_exempt(proc) || parent.is_some_and(|p| env.is_exempt(p));
+    if exempt && a.reasons.is_empty() {
         return a;
     }
 
@@ -446,10 +459,27 @@ mod tests {
     #[test]
     fn game_tools_and_game_list_are_exempt() {
         let steam = node(10, 1, r"C:\Program Files (x86)\Steam\steam.exe", "steam.exe");
-        let game = node(20, 1, r"D:\Riot\VALORANT.exe", "VALORANT.exe");
+        let game = node(20, 1, r"D:\Riot Games\VALORANT\VALORANT.exe", "VALORANT.exe");
         let hidden_ps = "powershell -w hidden -enc SQBFAFgA";
         assert_eq!(score(&node(11, 10, PS, hidden_ps), Some(&steam)).score, 0);
         assert_eq!(score(&node(21, 20, PS, hidden_ps), Some(&game)).score, 0);
+    }
+
+    #[test]
+    fn game_names_outside_install_folders_are_not_exempt() {
+        let e = env();
+        for p in [
+            r"C:\Users\bob\AppData\Local\Temp\steam.exe",
+            r"C:\Users\bob\Downloads\steam.exe",
+            r"C:\Users\bob\Downloads\Games\valorant.exe",
+            r"C:\Users\bob\Games\steam.exe",
+            r"C:\Windows\Temp\steamapps\steam.exe",
+        ] {
+            assert!(!e.is_exempt(&node(1, 0, p, "")), "{p}");
+        }
+        assert!(e.is_exempt(&node(1, 0, r"D:\SteamLibrary\steamapps\common\x\valorant.exe", "")));
+        let fake = node(10, 1, r"C:\Users\bob\Downloads\steam.exe", "steam.exe");
+        assert!(score(&node(11, 10, PS, "powershell -w hidden -enc SQBFAFgA"), Some(&fake)).score >= SUSPECT);
     }
 
     #[test]

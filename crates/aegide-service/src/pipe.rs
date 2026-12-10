@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +27,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
@@ -137,8 +138,11 @@ fn dispatch(line: &str, pipe: &File, core: &Arc<Core>) -> Response {
         Ok(r) => r,
         Err(e) => return error_response(0, ErrorCode::BadRequest, format!("requête invalide : {e}")),
     };
+    if matches!(req.call, Call::ReportFullscreen { .. }) && !client_is_ui(pipe.as_raw_handle()) {
+        return error_response(req.id, ErrorCode::BadRequest, "appelant non autorisé".into());
+    }
     if req.call.requires_admin() && !client_is_admin(pipe.as_raw_handle()) {
-        let msg = "Cette action (baisser la protection, gérer la quarantaine, un processus gelé ou un blocage réseau) \
+        let msg = "Cette action (baisser la protection, Mode Jeu, gérer la quarantaine, un processus gelé ou un blocage réseau) \
                    nécessite les droits administrateur.";
         return error_response(req.id, ErrorCode::AdminRequired, msg.into());
     }
@@ -283,6 +287,23 @@ fn error_response(id: u64, code: ErrorCode, message: String) -> Response {
     Response { id, outcome: Outcome::Error(RpcError { code, message }) }
 }
 
+/// True if the client is Aegide's own UI: `aegide-ui.exe` in the service's folder (the
+/// install dir, admin-writable only, or the dev build's `target` dir).
+fn client_is_ui(pipe: HANDLE) -> bool {
+    let mut pid = 0;
+    if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) } == 0 {
+        return false;
+    }
+    let Some(path) = crate::realtime::process::Process::open(pid).and_then(|p| p.image_path()) else { return false };
+    let Ok(me) = std::env::current_exe() else { return false };
+    is_ui_path(&path, &me)
+}
+
+fn is_ui_path(path: &Path, service_exe: &Path) -> bool {
+    let dir = |p: &Path| p.parent().map(|d| d.to_string_lossy().to_lowercase());
+    path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("aegide-ui.exe")) && dir(path).is_some() && dir(path) == dir(service_exe)
+}
+
 /// True if the client of this pipe runs with an elevated administrator token.
 /// A non-elevated (UAC-filtered) admin token has Administrators as deny-only: false.
 fn client_is_admin(pipe: HANDLE) -> bool {
@@ -311,5 +332,19 @@ fn client_is_admin(pipe: HANDLE) -> bool {
             && CheckTokenMembership(token, sid.as_mut_ptr().cast(), &mut member) != 0;
         CloseHandle(token);
         ok && member != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_ui_path;
+    use std::path::Path;
+
+    #[test]
+    fn only_the_ui_next_to_the_service_may_report_fullscreen() {
+        let svc = Path::new(r"C:\Program Files\Aegide\aegide-service.exe");
+        assert!(is_ui_path(Path::new(r"C:\Program Files\Aegide\Aegide-UI.exe"), svc));
+        assert!(!is_ui_path(Path::new(r"C:\Users\x\Downloads\aegide-ui.exe"), svc));
+        assert!(!is_ui_path(Path::new(r"C:\Program Files\Aegide\evil.exe"), svc));
     }
 }

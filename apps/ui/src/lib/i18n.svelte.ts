@@ -43,6 +43,8 @@ const en = {
   disabled_sub: 'Nothing is being monitored',
   realtime_on: 'Real time: files and processes monitored',
   offline_help: 'Start the engine: {console} or install the service with {install}. Reconnects automatically.',
+  key_banner:
+    'No abuse.ch key: SHA-256 detection is limited to the built-in hashes (YARA rules and behavior monitoring still work). Add a free key from an elevated terminal: {cmd}',
   state_label: 'Protection state',
   action_active: 'Active',
   action_pause15: 'Pause 15 min',
@@ -240,6 +242,8 @@ const fr: Record<Key, string> = {
   disabled_sub: 'Aucune surveillance en cours',
   realtime_on: 'Temps réel : fichiers et processus surveillés',
   offline_help: 'Démarrez le moteur : {console} ou installez le service avec {install}. Reconnexion automatique.',
+  key_banner:
+    'Aucune clé abuse.ch : la détection SHA-256 se limite aux empreintes intégrées (règles YARA et surveillance comportementale restent actives). Ajoutez une clé gratuite depuis un terminal administrateur : {cmd}',
   state_label: 'État de la protection',
   action_active: 'Actif',
   action_pause15: 'Pause 15 min',

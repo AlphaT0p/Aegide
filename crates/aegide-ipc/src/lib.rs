@@ -160,7 +160,7 @@ pub enum Call {
 }
 
 impl Call {
-    /// Calls that lower protection or touch quarantined files need an elevated admin.
+    /// Calls that lower protection (Game Mode included) or touch quarantined files need an elevated admin.
     pub fn requires_admin(&self) -> bool {
         match self {
             Call::SetState(t) => t.lowers_protection(),
@@ -171,7 +171,8 @@ impl Call {
             | Call::ResumeProcess { .. }
             | Call::KillQuarantine { .. }
             | Call::NetBlock { .. }
-            | Call::NetUnblock { .. } => true,
+            | Call::NetUnblock { .. }
+            | Call::SetGameMode { .. } => true,
             _ => false,
         }
     }
@@ -576,7 +577,8 @@ mod tests {
         assert!(Call::NetUnblock { id: 1 }.requires_admin());
         assert!(!Call::ListConnections.requires_admin());
         assert!(!Call::ListNetRules.requires_admin());
-        assert!(!Call::SetGameMode { mode: GameModeSetting::On }.requires_admin());
+        // Game Mode skips scans and notifications: a lowering of protection.
+        assert!(Call::SetGameMode { mode: GameModeSetting::Off }.requires_admin());
         assert!(!Call::ReportFullscreen { active: true }.requires_admin());
     }
 }

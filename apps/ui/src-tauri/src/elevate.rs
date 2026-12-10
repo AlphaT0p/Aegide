@@ -1,7 +1,7 @@
 //! Replays an admin-only call as `aegide-service --<command> ...` through UAC.
 
 use crate::UiError;
-use aegide_ipc::{Call, Target};
+use aegide_ipc::{Call, GameModeSetting, Target};
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -37,6 +37,11 @@ fn cli_args(call: &Call) -> Result<String, UiError> {
             format!("--net-block \"{target}\"")
         }
         Call::NetUnblock { id } => format!("--net-unblock {id}"),
+        Call::SetGameMode { mode } => format!("--game-mode {}", match mode {
+            GameModeSetting::Auto => "auto",
+            GameModeSetting::On => "on",
+            GameModeSetting::Off => "off",
+        }),
         _ => return Err(UiError::new("error", "action sans élévation possible")),
     })
 }
@@ -106,5 +111,6 @@ mod tests {
         );
         assert!(cli_args(&Call::NetBlock { target: r#"a" --set-state disabled"#.into() }).is_err());
         assert_eq!(cli_args(&Call::NetUnblock { id: 3 }).unwrap(), "--net-unblock 3");
+        assert_eq!(cli_args(&Call::SetGameMode { mode: GameModeSetting::On }).unwrap(), "--game-mode on");
     }
 }

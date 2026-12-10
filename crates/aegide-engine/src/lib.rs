@@ -450,9 +450,9 @@ impl Engine {
         }
         let rules = self.yara();
         let wants_yara = e.size <= yara::MAX_SIZE;
-        // shortcut: cache key is (path, size, mtime); a timestomped edit keeping both
-        // reuses the old hash. Add the NTFS ChangeTime to the key later.
-        let cached = self.store.cached_hash(path, e.size as i64, e.mtime);
+        // Without a change time (attributes unreadable) the cache is neither read nor written.
+        let ctime = scan::change_time(&e.path);
+        let cached = ctime.and_then(|c| self.store.cached_hash(path, e.size as i64, e.mtime, c));
         let from_cache = cached.is_some();
         let old_gen = cached.map_or(0, |c| c.1);
         // Small files are read once, for both the hash and the rules.
@@ -485,8 +485,8 @@ impl Engine {
                 new_gen = rules.generation;
             }
         }
-        if !from_cache || new_gen != old_gen {
-            self.queue_hash((path.to_string(), e.size as i64, e.mtime, hash, new_gen));
+        if let Some(c) = ctime.filter(|_| !from_cache || new_gen != old_gen) {
+            self.queue_hash((path.to_string(), e.size as i64, e.mtime, c, hash, new_gen));
         }
         if let Some(name) = found {
             let hex = sigdb::to_hex(&hash);
@@ -523,6 +523,13 @@ impl Engine {
         self.log("threat_detected", &format!("Menace détectée ({origin}) : {name}"), Some(&shown));
         if is_windows_file(path) {
             let error = "fichier système Windows : non isolé par sécurité".to_string();
+            self.log("quarantine_failed", &format!("{name} : {error}"), Some(&shown));
+            return Threat { path: shown, name: name.into(), sha256: sha256.into(), quarantine_id: None, error: Some(error) };
+        }
+        // Unattended detections never remove an installed program: a false positive would
+        // break it silently. The alert stays; the user decides.
+        if origin != "scan" && is_installed_program(path) {
+            let error = "programme installé (Program Files) : non isolé automatiquement, à vérifier".to_string();
             self.log("quarantine_failed", &format!("{name} : {error}"), Some(&shown));
             return Threat { path: shown, name: name.into(), sha256: sha256.into(), quarantine_id: None, error: Some(error) };
         }
@@ -697,6 +704,17 @@ pub fn is_windows_file(path: &Path) -> bool {
     p.starts_with(&format!("{root}\\")) && !p.starts_with(&format!("{root}\\temp\\"))
 }
 
+/// An executable or library under a Program Files folder (admin-writable only).
+pub fn is_installed_program(path: &Path) -> bool {
+    let p = path.to_string_lossy().to_lowercase();
+    let binary = p.ends_with(".exe") || p.ends_with(".dll");
+    binary
+        && ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+            .iter()
+            .filter_map(|v| std::env::var(v).ok())
+            .any(|pf| p.starts_with(&format!("{}\\", pf.trim_end_matches('\\').to_lowercase())))
+}
+
 /// Quotes a CSV cell and defuses spreadsheet formulas: file names are attacker-controlled.
 fn csv_cell(s: &str) -> String {
     let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{s}") } else { s.to_string() };
@@ -814,6 +832,21 @@ mod tests {
     }
 
     #[test]
+    fn installed_programs_are_never_auto_quarantined() {
+        let root = temp_dir("pf");
+        let engine = Engine::open(&root.join("data"), false).unwrap();
+        let pf = std::env::var("ProgramFiles").unwrap();
+        let app = Path::new(&pf).join(r"Vendor\app.exe");
+        assert!(is_installed_program(&app));
+        let t = engine.neutralize(&app, "Test", "00", "temps réel");
+        assert!(t.quarantine_id.is_none() && t.error.as_deref().is_some_and(|e| e.contains("Program Files")));
+        assert!(!is_installed_program(&Path::new(&pf).join("readme.txt")));
+        assert!(!is_installed_program(Path::new(r"C:\Users\bob\Downloads\app.exe")));
+        drop(engine);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn hot_signature_update_uses_hash_cache() {
         let root = temp_dir("hot");
         let data = root.join("data");
@@ -831,6 +864,13 @@ mod tests {
         // Detected from the cached hash, without re-reading the file.
         let v = engine.check_path(&file);
         assert!(matches!(&v, Verdict::Malicious { name, .. } if name == "Feed.Test"), "{v:?}");
+
+        // Same size, mtime put back (timestomping): the change time still invalidates the cache.
+        let mtime = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, b"brand new malware sampl3").unwrap();
+        fs::File::options().write(true).open(&file).unwrap().set_modified(mtime).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), mtime);
+        assert_eq!(engine.check_path(&file), Verdict::Clean);
 
         // The merged database survives a restart; the old file was removed.
         drop(engine);

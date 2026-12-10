@@ -41,7 +41,8 @@ priority, never interrupts a game, and can always be fully turned off by an admi
   (administrator approval). Filters live in a dynamic Windows Filtering Platform session:
   they vanish if the service stops and are lifted as soon as protection is not active.
   Windows system programs, Aegide and local addresses are never blocked.
-- **Game Mode**: detects fullscreen apps and known games automatically. Scans pause,
+- **Game Mode**: detects fullscreen apps and known games automatically (forcing it on or off
+  needs administrator approval; only Aegide's own UI may report a fullscreen app). Scans pause,
   signature downloads wait, and notifications are held until you stop playing.
 - **EcoQoS and background priority**: the engine runs with Windows' efficiency mode
   (`PROCESS_MODE_BACKGROUND` + EcoQoS), so it uses spare cycles and efficient cores only.
@@ -50,7 +51,8 @@ priority, never interrupts a game, and can always be fully turned off by an admi
 - **Trusted list**: a restored file is never reported again; remove it at any time.
 - **Live signatures**: SHA-256 hashes from the abuse.ch MalwareBazaar feed, refreshed every
   4 hours, memory-mapped and hot-swapped without restarting.
-- **Fast rescans**: a SQLite hash cache skips unchanged files.
+- **Fast rescans**: a SQLite hash cache skips unchanged files (same path, size, last write
+  time and NTFS change time, so a timestomped edit is rescanned).
 - **Fully disableable**: pause, disable, or set the registry kill switch
   `HKLM\SOFTWARE\Aegide\EmergencyDisable` (DWORD 1). Lowering protection needs admin rights.
 - **Bilingual interface**: English and French, following the Windows language by default.
@@ -160,6 +162,24 @@ MalwareBazaar exports require a free abuse.ch Auth-Key:
 
 The key is stored in the service database, never sent anywhere but abuse.ch. Without a key,
 Aegide uses its built-in signatures only.
+
+## Known limits
+
+- **Administrator attackers**: Aegide has no kernel driver or self-protection. Malware
+  running with administrator rights can stop the service, use the kill switch or delete
+  files; Aegide protects against threats running with the user's rights.
+- **Large files**: files over 128 MB are skipped by scans (counted as "skipped").
+- **Without an abuse.ch key** SHA-256 detection is limited to the built-in hashes; YARA rules,
+  the behavior engine, the ransomware shield and Feodo Tracker IPs still work.
+- **Exemptions**: game launchers, anti-cheats and games of `games.txt` are exempt from
+  behavior scoring and freezing only when they run from Program Files or a game library
+  (`D:\SteamLibrary`, `C:\Riot Games`...); explicit system sabotage is always scored.
+  Unattended detections never quarantine a program installed under Program Files: the
+  alert is raised and you decide.
+- **Quarantine key**: sealed with machine DPAPI, so any administrator of this PC can
+  decrypt quarantined files (they are not exported anywhere).
+- **Restoring a file trusts it**: a restored file goes to the trusted list and is never
+  reported again until you remove it.
 
 ## Command line
 

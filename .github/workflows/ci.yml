@@ -1,0 +1,43 @@
+# Tests every push and pull request on main and dev: Rust workspace (warnings are
+# errors) and the Svelte/TypeScript check of the UI.
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: apps/ui/package-lock.json
+
+      # rust-toolchain.toml pins stable MSVC; rustup installs it on first use.
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install UI dependencies
+        run: npm ci
+        working-directory: apps/ui
+
+      - name: Rust tests
+        run: cargo test --workspace
+
+      - name: UI check
+        run: npm --prefix apps/ui run check
