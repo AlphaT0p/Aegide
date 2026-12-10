@@ -62,7 +62,7 @@ priority, never interrupts a game, and can always be fully turned off by an admi
 - **Fully disableable**: pause, disable, or set the registry kill switch
   `HKLM\SOFTWARE\Aegide\EmergencyDisable` (DWORD 1). Lowering protection needs admin rights.
 - **Bilingual interface**: English and French, following the Windows language by default.
-- **Tiny footprint**: a **~9 MB** installer (9.06 MiB for 0.5.0), signed auto-updates.
+- **Tiny footprint**: a **~9 MB** installer (9.08 MiB for 0.5.1), signed auto-updates.
 
 ## Screenshots
 
@@ -167,7 +167,9 @@ MalwareBazaar exports require a free abuse.ch Auth-Key:
    ```
 
 The key is stored in the service database, never sent anywhere but abuse.ch. Without a key,
-Aegide uses its built-in signatures only.
+"Update" still downloads the public Feodo Tracker C2 list; MalwareBazaar, ThreatFox and
+URLhaus need the key. A failed download shows its exact cause (DNS, timeout, TLS, HTTP code)
+and is retried every minute outside Game Mode. Downloads trust the Windows certificate store.
 
 ## Known limits
 
@@ -193,7 +195,7 @@ Aegide uses its built-in signatures only.
 `--behavior`, `--frozen`, `--resume <pid>`, `--kill-quarantine <pid>`, `--net-connections`, `--net-rules`,
 `--net-block <exe|ip>`, `--net-unblock <id>`, `--quarantine`, `--restore <id>`, `--delete <id>`, `--allowlist`, `--unallow <sha256>`,
 `--logs`, `--game-mode auto|on|off`, `--set-state active|disabled|pause:<minutes>`,
-`--install`, `--uninstall`.
+`--install`, `--restart`, `--uninstall`.
 
 ## License
 

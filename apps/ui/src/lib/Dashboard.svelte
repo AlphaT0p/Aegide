@@ -194,7 +194,7 @@
           <p class="text-muted">{t('signatures')}</p>
           <button
             type="button"
-            disabled={!st.feed_configured || st.signatures_updating || updating}
+            disabled={st.signatures_updating || updating}
             onclick={updateSignatures}
             class="rounded-md border border-edge px-2 py-0.5 transition enabled:hover:border-active enabled:hover:text-active focus-visible:outline-2 focus-visible:outline-active disabled:opacity-40"
           >
@@ -204,7 +204,9 @@
         <p class="mt-1 font-mono text-sm tabular-nums">{formatNumber(st.signatures)}</p>
         <p class="text-[11px] text-active">{t('yara_rules', { n: formatNumber(st.yara_rules) })}</p>
         <p class="text-[11px] text-muted">
-          {#if !st.feed_configured}
+          {#if !st.feed_configured && st.net_feed_updated_at}
+            {t('feed_public_only', { d: formatDate(st.net_feed_updated_at) })}
+          {:else if !st.feed_configured}
             {t('feed_missing_key')}
           {:else if st.signatures_updated_at}
             {t('feed_updated', { d: formatDate(st.signatures_updated_at) })}

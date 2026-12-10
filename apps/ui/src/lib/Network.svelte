@@ -10,13 +10,17 @@
   let notice = $state('')
   let noticeError = $state(false)
   let busy = $state(false)
+  /** Why the last refresh failed, shown in place of the list; null while it works. */
+  let loadError = $state<string | null>(null)
 
   async function load() {
     try {
       ;[conns, rules] = await Promise.all([rpc<NetConnection[]>('list_connections'), rpc<NetRule[]>('list_net_rules')])
+      loadError = null
     } catch (e) {
-      conns = null
-      say(errorText(e), true)
+      // The service's own message (pipe, protocol or RPC error), not a generic text.
+      const err = e as { message?: string }
+      loadError = err?.message ? `${errorText(e)} (${err.message})` : errorText(e)
     }
   }
 
@@ -140,15 +144,18 @@
       </div>
     </div>
 
+    {#if loadError}
+      <p role="alert" class="rounded-xl border border-off/50 bg-off/10 px-4 py-3 font-mono text-xs text-off">{loadError}</p>
+    {/if}
     {#if conns === null}
-      <p class="text-sm text-muted">{t('service_unreachable')}</p>
+      <p class="text-sm text-muted">{loadError ? t('service_unreachable') : t('loading')}</p>
     {:else if shown.length === 0}
       <div class="rounded-xl border border-edge bg-surface px-5 py-10 text-center text-sm text-muted">
         {conns.length ? t('net_no_match') : t('net_conns_empty')}
       </div>
     {:else}
       <ul class="flex flex-col gap-1.5">
-        {#each shown as c (c.pid + ':' + c.remote_ip + ':' + c.remote_port)}
+        {#each shown as c, i (c.pid + ':' + c.remote_ip + ':' + c.remote_port + ':' + i)}
           <li
             class="flex items-center gap-3 rounded-xl border bg-surface px-4 py-2 {c.verdict === 'malicious'
               ? 'border-off/60 shadow-[0_0_18px_-10px_var(--color-off)]'

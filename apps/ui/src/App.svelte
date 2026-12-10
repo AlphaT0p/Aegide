@@ -10,7 +10,8 @@
   import Quarantine from './lib/Quarantine.svelte'
   import Scan from './lib/Scan.svelte'
   import { errorText, i18n, setLang, t, type Lang } from './lib/i18n.svelte'
-  import { service, startPolling } from './lib/service.svelte'
+  import { sleep } from './lib/api'
+  import { refresh, service, startPolling } from './lib/service.svelte'
 
   type UpdateState =
     | { kind: 'idle' | 'checking' | 'installing' | 'no_release' }
@@ -72,6 +73,26 @@
       prefs = await invoke<Prefs>(cmd, { on })
     } catch (e) {
       note = String(e)
+    }
+  }
+
+  let restarting = $state(false)
+  async function restartService() {
+    note = ''
+    restarting = true
+    try {
+      await invoke('restart_service')
+      // The pipe comes back a moment after the service reports "running".
+      for (let i = 0; i < 30; i++) {
+        await refresh()
+        if (service.link === 'online') break
+        await sleep(500)
+      }
+      note = t(service.link === 'online' ? 'service_restarted' : 'service_restart_late')
+    } catch (e) {
+      note = errorText(e)
+    } finally {
+      restarting = false
     }
   }
 
@@ -174,6 +195,18 @@
         class="rounded-lg border border-edge px-2 py-1.5 text-left font-sans text-xs text-text tabular-nums transition enabled:hover:border-active enabled:hover:text-active focus-visible:outline-2 focus-visible:outline-active disabled:opacity-50"
       >
         {updLabel}
+      </button>
+      <button
+        type="button"
+        disabled={restarting}
+        onclick={restartService}
+        class="flex items-center gap-1.5 rounded-lg border border-edge px-2 py-1.5 text-left font-sans text-xs text-text transition enabled:hover:border-pause enabled:hover:text-pause focus-visible:outline-2 focus-visible:outline-pause disabled:opacity-50"
+      >
+        {restarting ? t('service_restarting') : t('restart_service')}
+        <svg class="size-3 opacity-60" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" />
+        </svg>
+        <span class="sr-only">{t('admin_hint')}</span>
       </button>
       {#if prefs}
         {#each [{ cmd: 'set_auto_update', label: 'auto_updates', on: prefs.auto_update }, { cmd: 'set_autostart', label: 'autostart', on: prefs.autostart }] as const as p (p.cmd)}

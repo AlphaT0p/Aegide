@@ -81,6 +81,13 @@ async fn export_logs(format: ExportFormat, path: PathBuf) -> Result<(), UiError>
     .await
 }
 
+/// "Restart service" button: `aegide-service --restart` through UAC; returns once the
+/// service runs again (the dashboard then reconnects).
+#[tauri::command]
+async fn restart_service() -> Result<(), UiError> {
+    blocking(|| elevate::run_args("--restart")).await
+}
+
 /// "Test notifications" button: shows a toast and reports Windows' error, if any.
 #[tauri::command]
 fn test_notification(title: String, body: String) -> Result<(), UiError> {
@@ -131,6 +138,7 @@ pub fn run() {
             export_logs,
             test_notification,
             set_language,
+            restart_service,
             update::update_state,
             update::check_updates,
             update::get_prefs,

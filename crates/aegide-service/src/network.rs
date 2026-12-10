@@ -142,10 +142,21 @@ fn worker(core: &Core, jobs: &Sender<Job>) {
                 reason,
             });
         }
-        out.sort_by(|a, b| (b.verdict as u8, &a.process, a.pid).cmp(&(a.verdict as u8, &b.process, b.pid)));
-        core.net.set(out);
+        core.net.set(merge_duplicates(out));
         std::thread::sleep(POLL);
     }
+}
+
+/// Riskiest first, then by process. Sockets of one process to the same endpoint (several
+/// local ports) are shown once, established before connecting: the UI keys rows by
+/// process and endpoint.
+fn merge_duplicates(mut v: Vec<NetConnection>) -> Vec<NetConnection> {
+    v.sort_by(|a, b| {
+        (b.verdict as u8, &a.process, a.pid, &a.remote_ip, a.remote_port, a.connecting)
+            .cmp(&(a.verdict as u8, &b.process, b.pid, &b.remote_ip, b.remote_port, b.connecting))
+    });
+    v.dedup_by(|b, a| (a.pid, &a.remote_ip, a.remote_port) == (b.pid, &b.remote_ip, b.remote_port));
+    v
 }
 
 /// Executable of a process: from the process tree, else asked to Windows.
@@ -399,5 +410,30 @@ mod tests {
         let ps = node(r"C:\Users\bob\AppData\Local\Temp\powershell.exe", "powershell -EncodedCommand AAAA");
         let a = assess_connection(&ps, None, &e, Some("ThreatFox"), "evil-c2.example (203.0.113.66:443)").unwrap();
         assert_eq!(a.score, 100);
+    }
+
+    #[test]
+    fn same_endpoint_sockets_are_listed_once() {
+        let c = |pid, ip: &str, connecting, verdict| NetConnection {
+            pid,
+            process: "claude.exe".into(),
+            path: None,
+            remote_ip: ip.into(),
+            remote_port: 443,
+            domain: None,
+            connecting,
+            verdict,
+            reason: None,
+        };
+        let v = merge_duplicates(vec![
+            c(1, "2607:6bc0::10", true, NetVerdict::Safe),
+            c(1, "2607:6bc0::10", false, NetVerdict::Safe),
+            c(1, "2607:6bc0::10", false, NetVerdict::Safe),
+            c(2, "2607:6bc0::10", false, NetVerdict::Safe),
+            c(1, "1.1.1.1", false, NetVerdict::Malicious),
+        ]);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0].verdict, NetVerdict::Malicious);
+        assert!(!v[1].connecting && v[1].pid == 1);
     }
 }

@@ -83,6 +83,7 @@ pub fn full_status(core: &Core) -> Status {
         signatures_updating: core.feed.running(),
         feed_configured: core.engine.setting(feed::KEY_SETTING).is_some(),
         feed_error: core.feed.error(),
+        net_feed_updated_at: feed::net_updated_at(core),
         game_mode: core.game.status(),
         yara_rules: core.engine.yara_rule_count(),
         ransomware_shield: core.shield.active.load(std::sync::atomic::Ordering::Relaxed),
@@ -104,6 +105,7 @@ Usage : aegide-service <commande>
     --console                 lance le moteur au premier plan (Ctrl+C pour quitter)
     --install                 installe/met à jour et démarre le service (administrateur)
     --stop                    arrête le service (administrateur)
+    --restart                 redémarre le service (administrateur)
     --uninstall               arrête et supprime le service (administrateur)
   Protection
     --status                  état de la protection
@@ -143,6 +145,7 @@ fn main() -> ExitCode {
         ["--console"] => run_console(),
         ["--install"] => install(),
         ["--stop"] => stop(),
+        ["--restart"] => restart(),
         ["--uninstall"] => uninstall(),
         ["--status"] => rpc::<Status>(Call::GetStatus).map(|s| print_status(&s)),
         ["--set-state", t] => parse_target(t).and_then(|t| rpc::<Status>(Call::SetState(t))).map(|s| print_status(&s)),
@@ -551,6 +554,24 @@ fn stop() -> Res {
         Some(s) => wait_stopped(&s).map(|()| println!("Service « {SERVICE_NAME} » arrêté.")),
         None => Ok(println!("Service « {SERVICE_NAME} » non installé.")),
     }
+}
+
+/// Stops then starts the service and waits until it runs again.
+fn restart() -> Res {
+    let access = ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::START;
+    let Some(service) = open_existing(access)? else {
+        return Err(format!("service « {SERVICE_NAME} » non installé").into());
+    };
+    wait_stopped(&service)?;
+    service.start::<&str>(&[])?;
+    for _ in 0..100 {
+        if service.query_status()?.current_state == ServiceState::Running {
+            println!("Service « {SERVICE_NAME} » redémarré.");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("le service n'a pas redémarré dans les 10 s".into())
 }
 
 fn uninstall() -> Res {

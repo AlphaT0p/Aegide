@@ -1,11 +1,11 @@
 [package]
 name = "aegide-service"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 
 [dependencies]
-aegide-engine = { version = "0.5.0", path = "../aegide-engine" }
-aegide-ipc = { version = "0.5.0", path = "../aegide-ipc" }
+aegide-engine = { version = "0.5.1", path = "../aegide-engine" }
+aegide-ipc = { version = "0.5.1", path = "../aegide-ipc" }
 notify = "9.0.0"
 serde = "1.0.230"
 serde_json = "1.0.157"

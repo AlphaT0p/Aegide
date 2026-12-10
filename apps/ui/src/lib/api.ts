@@ -14,6 +14,7 @@ export type Status = {
   signatures_updating: boolean
   feed_configured: boolean
   feed_error: string | null
+  net_feed_updated_at?: number | null
   game_mode: { active: boolean; setting: GameModeSetting; reason: string | null }
   yara_rules: number
   ransomware_shield: boolean

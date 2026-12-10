@@ -204,6 +204,10 @@ pub struct Status {
     pub feed_configured: bool,
     /// Last feed failure, cleared on success.
     pub feed_error: Option<String>,
+    /// Last successful network indicator download (Unix seconds); without a key, only the
+    /// public Feodo Tracker feed.
+    #[serde(default)]
+    pub net_feed_updated_at: Option<i64>,
     pub game_mode: GameModeStatus,
     /// Compiled YARA-X rules (built-in and custom).
     #[serde(default)]
