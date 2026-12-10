@@ -3,7 +3,7 @@
 use crate::{Core, apply_game_mode, feed, full_status, wide};
 use aegide_engine::EngineError;
 use aegide_ipc::{
-    CLIENT_ACCESS, Call, ErrorCode, MAX_REQUEST, Outcome, Request, Response, RpcError,
+    CLIENT_ACCESS, Call, ErrorCode, MAX_REQUEST, NetRule, NetRuleKind, Outcome, Request, Response, RpcError,
     State, Target,
 };
 use serde::Serialize;
@@ -138,7 +138,7 @@ fn dispatch(line: &str, pipe: &File, core: &Arc<Core>) -> Response {
         Err(e) => return error_response(0, ErrorCode::BadRequest, format!("requête invalide : {e}")),
     };
     if req.call.requires_admin() && !client_is_admin(pipe.as_raw_handle()) {
-        let msg = "Cette action (baisser la protection, gérer la quarantaine ou un processus gelé) \
+        let msg = "Cette action (baisser la protection, gérer la quarantaine, un processus gelé ou un blocage réseau) \
                    nécessite les droits administrateur.";
         return error_response(req.id, ErrorCode::AdminRequired, msg.into());
     }
@@ -164,6 +164,8 @@ fn handle(call: Call, core: &Arc<Core>) -> Result<Value, RpcError> {
                 Target::Disabled => "désactivée".to_string(),
             };
             engine.log("state_changed", &format!("Protection {label}"), None);
+            // Network blocks follow the protection state right away (all removed unless Active).
+            core.wfp.sync(core);
             json(full_status(core))
         }
         Call::SetGameMode { mode } => {
@@ -213,12 +215,50 @@ fn handle(call: Call, core: &Arc<Core>) -> Result<Value, RpcError> {
         Call::KillQuarantine { pid } => {
             json(crate::freeze::kill_and_quarantine(core, pid, "Comportement.Critique").map_err(failed)?)
         }
+        Call::ListConnections => json(core.net.list()),
+        Call::ListNetRules => json(net_rules(core).map_err(engine_error)?),
+        Call::NetBlock { target } => net_block(core, &target),
+        Call::NetUnblock { id } => {
+            let rule = engine.remove_net_rule(id).map_err(engine_error)?;
+            core.wfp.sync(core);
+            engine.log("net_unblocked", &format!("Blocage réseau retiré : {}", rule.target), None);
+            json(rule)
+        }
         Call::ListBehaviorAlerts { limit } => json(engine.behavior_alerts(limit).map_err(engine_error)?),
         Call::ListAllowlist => json(engine.list_allowlist().map_err(engine_error)?),
         Call::RemoveAllowlist { sha256 } => json(engine.remove_allowlist(&sha256).map_err(engine_error)?),
         Call::GetLogs { limit, after_id } => json(engine.logs(limit, after_id).map_err(engine_error)?),
         Call::ExportLogs { format } => json(engine.export_logs(format).map_err(engine_error)?),
     }
+}
+
+fn net_rules(core: &Core) -> Result<Vec<NetRule>, EngineError> {
+    let mut rules = core.engine.net_rules()?;
+    for r in &mut rules {
+        r.active = core.wfp.is_active(r.id);
+    }
+    Ok(rules)
+}
+
+/// Saves a block rule and applies it now (when protection is Active). A rule WFP refuses
+/// is not kept: the user sees why.
+fn net_block(core: &Arc<Core>, target: &str) -> Result<Value, RpcError> {
+    let invalid = |message: String| RpcError { code: ErrorCode::InvalidParams, message };
+    let (kind, target) = crate::wfp::parse_target(target, &core.env).map_err(|e| invalid(e.into()))?;
+    if kind == NetRuleKind::App && !std::path::Path::new(&target).is_file() {
+        return Err(invalid(format!("exécutable introuvable : {target}")));
+    }
+    let mut rule = core.engine.add_net_rule(kind, &target).map_err(engine_error)?;
+    core.wfp.sync(core);
+    rule.active = core.wfp.is_active(rule.id);
+    if core.ctrl.status().state == State::Active && !rule.active {
+        let why = core.wfp.error(rule.id).unwrap_or_else(|| "filtre WFP non appliqué".into());
+        let _ = core.engine.remove_net_rule(rule.id);
+        core.wfp.sync(core);
+        return Err(failed(why));
+    }
+    core.engine.log("net_blocked", &format!("Trafic sortant bloqué : {}", rule.target), (kind == NetRuleKind::App).then_some(rule.target.as_str()));
+    json(rule)
 }
 
 fn failed(message: String) -> RpcError {

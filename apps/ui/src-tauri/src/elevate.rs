@@ -32,6 +32,11 @@ fn cli_args(call: &Call) -> Result<String, UiError> {
         Call::RemoveAllowlist { sha256 } => format!("--unallow {}", hex_id(sha256)?),
         Call::ResumeProcess { pid } => format!("--resume {pid}"),
         Call::KillQuarantine { pid } => format!("--kill-quarantine {pid}"),
+        // Quoted: paths have spaces. Windows paths cannot contain '"'; refuse it anyway.
+        Call::NetBlock { target } if !target.contains('"') && !target.ends_with('\\') => {
+            format!("--net-block \"{target}\"")
+        }
+        Call::NetUnblock { id } => format!("--net-unblock {id}"),
         _ => return Err(UiError::new("error", "action sans élévation possible")),
     })
 }
@@ -95,5 +100,11 @@ mod tests {
         assert_eq!(cli_args(&Call::RemoveAllowlist { sha256: "ab".into() }).unwrap(), "--unallow ab");
         assert_eq!(cli_args(&Call::ResumeProcess { pid: 42 }).unwrap(), "--resume 42");
         assert_eq!(cli_args(&Call::KillQuarantine { pid: 7 }).unwrap(), "--kill-quarantine 7");
+        assert_eq!(
+            cli_args(&Call::NetBlock { target: r"C:\Program Files\x\a.exe".into() }).unwrap(),
+            r#"--net-block "C:\Program Files\x\a.exe""#
+        );
+        assert!(cli_args(&Call::NetBlock { target: r#"a" --set-state disabled"#.into() }).is_err());
+        assert_eq!(cli_args(&Call::NetUnblock { id: 3 }).unwrap(), "--net-unblock 3");
     }
 }

@@ -18,6 +18,8 @@ export type Status = {
   yara_rules: number
   ransomware_shield: boolean
   canaries: number
+  net_rules: number
+  net_indicators: number
 }
 export type Target = { state: 'active' } | { state: 'paused'; minutes: number } | { state: 'disabled' }
 export type ScanKind = { kind: 'quick' } | { kind: 'full' } | { kind: 'custom'; path: string }
@@ -66,6 +68,19 @@ export type BehaviorAlert = {
   reasons: BehaviorReason[]
 }
 export type FrozenProcess = { pid: number; started: number; frozen_at: number; alert: BehaviorAlert }
+export type NetVerdict = 'safe' | 'suspect' | 'malicious'
+export type NetConnection = {
+  pid: number
+  process: string
+  path: string | null
+  remote_ip: string
+  remote_port: number
+  domain: string | null
+  connecting: boolean
+  verdict: NetVerdict
+  reason: string | null
+}
+export type NetRule = { id: number; kind: 'app' | 'ip'; target: string; added_at: number; active: boolean }
 export type LogEntry = { id: number; ts: number; kind: string; message: string; path: string | null }
 export type UiError = { code: string; message: string }
 

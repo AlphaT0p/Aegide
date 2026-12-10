@@ -11,15 +11,17 @@ mod behavior;
 mod controller;
 mod feed;
 mod freeze;
+mod network;
 mod game;
 mod pipe;
 mod realtime;
 mod shield;
+mod wfp;
 
 use aegide_engine::Engine;
 use aegide_ipc::{
-    Call, ExportFormat, GameModeSetting, LogEntry, QuarantineItem, ScanKind, ScanStatus, State, Status,
-    Target,
+    Call, ExportFormat, GameModeSetting, LogEntry, NetConnection, NetRule, QuarantineItem, ScanKind, ScanStatus, State,
+    Status, Target,
 };
 use controller::Controller;
 use std::error::Error;
@@ -53,6 +55,10 @@ pub struct Core {
     pub tree: std::sync::Mutex<behavior::ProcessTree>,
     pub frozen: freeze::Frozen,
     pub shield: shield::Shield,
+    /// Trusted locations: Windows folder, Program Files, games (behavior guards).
+    pub env: Arc<behavior::Env>,
+    pub net: network::NetMonitor,
+    pub wfp: wfp::Wfp,
 }
 
 /// Applies game mode effects when it flips: scans wait, the whole service drops to
@@ -81,6 +87,8 @@ pub fn full_status(core: &Core) -> Status {
         yara_rules: core.engine.yara_rule_count(),
         ransomware_shield: core.shield.active.load(std::sync::atomic::Ordering::Relaxed),
         canaries: core.shield.canaries.load(std::sync::atomic::Ordering::Relaxed),
+        net_rules: core.engine.net_rules().map_or(0, |r| r.len() as u32),
+        net_indicators: core.engine.net_indicators().len() as u64,
         ..core.ctrl.status()
     }
 }
@@ -113,6 +121,10 @@ Usage : aegide-service <commande>
     --frozen                  processus gelés en attente de décision
     --resume <pid>            dégèle un processus (administrateur)
     --kill-quarantine <pid>   termine un processus gelé, exécutable en quarantaine (administrateur)
+    --net-connections         connexions sortantes actives et leur réputation
+    --net-rules               règles de blocage réseau (WFP)
+    --net-block <exe|ip>      bloque le trafic sortant d'un exécutable ou vers une IP (administrateur)
+    --net-unblock <id>        supprime une règle de blocage réseau (administrateur)
     --allowlist               liste les hashs de confiance (fichiers restaurés)
     --unallow <sha256>        retire un hash de la liste de confiance (administrateur)
   Journaux
@@ -155,6 +167,15 @@ fn main() -> ExitCode {
         ["--kill-quarantine", pid] => parse_pid(pid)
             .and_then(|pid| rpc::<aegide_ipc::FrozenProcess>(Call::KillQuarantine { pid }))
             .map(|f| println!("Processus terminé, exécutable mis en quarantaine : {} (PID {})", f.alert.name, f.pid)),
+        ["--net-connections"] => rpc::<Vec<NetConnection>>(Call::ListConnections).map(|v| print_connections(&v)),
+        ["--net-rules"] => rpc::<Vec<NetRule>>(Call::ListNetRules).map(|v| print_net_rules(&v)),
+        ["--net-block", target] => rpc::<NetRule>(Call::NetBlock { target: target.to_string() })
+            .map(|r| println!("Bloqué (règle {}) : {}{}", r.id, r.target, if r.active { "" } else { " (appliqué quand la protection sera active)" })),
+        ["--net-unblock", id] => id
+            .parse::<i64>()
+            .map_err(|_| format!("identifiant invalide : {id}").into())
+            .and_then(|id| rpc::<NetRule>(Call::NetUnblock { id }))
+            .map(|r| println!("Débloqué : {}", r.target)),
         ["--behavior"] => rpc::<Vec<aegide_ipc::BehaviorAlert>>(Call::ListBehaviorAlerts { limit: 20 }).map(|v| print_alerts(&v)),
         ["--allowlist"] => rpc::<Vec<aegide_ipc::AllowlistItem>>(Call::ListAllowlist).map(|v| print_allowlist(&v)),
         ["--unallow", sha] => rpc::<aegide_ipc::AllowlistItem>(Call::RemoveAllowlist { sha256: sha.to_string() })
@@ -234,6 +255,7 @@ fn print_status(s: &Status) {
     println!("Signatures : {} (flux MalwareBazaar : {updated}{})", s.signatures, if s.signatures_updating { ", en cours" } else { "" });
     println!("Règles YARA-X : {}", s.yara_rules);
     println!("Bouclier anti-ransomware : {} ({} canaris)", if s.ransomware_shield { "actif" } else { "inactif" }, s.canaries);
+    println!("Réseau : {} règle(s) de blocage, {} indicateurs malveillants", s.net_rules, s.net_indicators);
     if !s.feed_configured {
         println!("  Clé abuse.ch absente : aegide-service --set-feed-key <clé>");
     }
@@ -272,6 +294,33 @@ fn print_quarantine(items: &[QuarantineItem]) {
     }
     for i in items {
         println!("{}  {}  {} octets  {}", i.id, i.threat, i.size, i.original_path);
+    }
+}
+
+fn print_connections(list: &[NetConnection]) {
+    if list.is_empty() {
+        println!("Aucune connexion sortante (ou protection inactive).");
+    }
+    for c in list {
+        let verdict = match c.verdict {
+            aegide_ipc::NetVerdict::Safe => "sain",
+            aegide_ipc::NetVerdict::Suspect => "SUSPECT",
+            aegide_ipc::NetVerdict::Malicious => "MALVEILLANT",
+        };
+        let host = c.domain.as_ref().map(|d| format!("{d} ")).unwrap_or_default();
+        let why = c.reason.as_ref().map(|r| format!("  ({r})")).unwrap_or_default();
+        println!("{verdict:<11} {:<24} PID {:<6} → {host}{}:{}{why}", c.process, c.pid, c.remote_ip, c.remote_port);
+    }
+}
+
+fn print_net_rules(list: &[NetRule]) {
+    if list.is_empty() {
+        println!("Aucune règle de blocage réseau.");
+    }
+    for r in list {
+        let kind = if r.kind == aegide_ipc::NetRuleKind::App { "app" } else { "ip " };
+        let state = if r.active { "actif  " } else { "inactif" };
+        println!("#{:<4} {kind} {state} ajoutée le {}  {}", r.id, aegide_engine::iso8601(r.added_at), r.target);
     }
 }
 
@@ -367,6 +416,9 @@ fn start_core(service: bool) -> Res {
         tree: Default::default(),
         frozen: Default::default(),
         shield: Default::default(),
+        env: Arc::new(behavior::Env::current(&game::load_game_list(&dir))),
+        net: Default::default(),
+        wfp: Default::default(),
     });
     pipe::serve(core.clone())
         .map_err(|e| format!("impossible d'ouvrir {} ({e}). Le service tourne-t-il déjà ?", aegide_ipc::pipe_name()))?;

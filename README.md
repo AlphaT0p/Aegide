@@ -33,6 +33,14 @@ priority, never interrupts a game, and can always be fully turned off by an admi
   Pictures, and a watch for bursts of encrypted-looking writes (Shannon entropy > 7.5).
   Either signal is a critical alert; a freshly started, uninstalled process writing heavily
   at that moment is frozen.
+- **Network monitoring**: outgoing TCP connections (IPv4/IPv6) with their process and, from
+  the local DNS cache, their domain. Known C2 IPs and domains (Feodo Tracker, plus ThreatFox
+  and URLhaus with an abuse.ch key) raise a critical alert; a suspicious process (behavior
+  score, launched from Temp or Downloads) opening outgoing connections gets a higher score.
+- **One-click blocking (WFP)**: block an executable or a remote IP from the Network tab
+  (administrator approval). Filters live in a dynamic Windows Filtering Platform session:
+  they vanish if the service stops and are lifted as soon as protection is not active.
+  Windows system programs, Aegide and local addresses are never blocked.
 - **Game Mode**: detects fullscreen apps and known games automatically. Scans pause,
   signature downloads wait, and notifications are held until you stop playing.
 - **EcoQoS and background priority**: the engine runs with Windows' efficiency mode
@@ -156,7 +164,8 @@ Aegide uses its built-in signatures only.
 ## Command line
 
 `aegide-service --help` lists every command: `--status`, `--scan quick|full|<path>`,
-`--behavior`, `--frozen`, `--resume <pid>`, `--kill-quarantine <pid>`, `--quarantine`, `--restore <id>`, `--delete <id>`, `--allowlist`, `--unallow <sha256>`,
+`--behavior`, `--frozen`, `--resume <pid>`, `--kill-quarantine <pid>`, `--net-connections`, `--net-rules`,
+`--net-block <exe|ip>`, `--net-unblock <id>`, `--quarantine`, `--restore <id>`, `--delete <id>`, `--allowlist`, `--unallow <sha256>`,
 `--logs`, `--game-mode auto|on|off`, `--set-state active|disabled|pause:<minutes>`,
 `--install`, `--uninstall`.
 

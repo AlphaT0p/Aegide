@@ -149,6 +149,14 @@ pub enum Call {
     ResumeProcess { pid: u32 },
     /// Terminates a suspended process and quarantines its executable (admin).
     KillQuarantine { pid: u32 },
+    /// Active outgoing TCP connections with their reputation.
+    ListConnections,
+    /// Network block rules (WFP), most recent first.
+    ListNetRules,
+    /// Blocks outgoing traffic of an executable (absolute path) or to a remote IP (admin).
+    NetBlock { target: String },
+    /// Removes a network block rule (admin).
+    NetUnblock { id: i64 },
 }
 
 impl Call {
@@ -161,7 +169,9 @@ impl Call {
             | Call::SetFeedKey { .. }
             | Call::RemoveAllowlist { .. }
             | Call::ResumeProcess { .. }
-            | Call::KillQuarantine { .. } => true,
+            | Call::KillQuarantine { .. }
+            | Call::NetBlock { .. }
+            | Call::NetUnblock { .. } => true,
             _ => false,
         }
     }
@@ -203,6 +213,12 @@ pub struct Status {
     /// Canary files currently in place.
     #[serde(default)]
     pub canaries: u32,
+    /// Network block rules saved by the user.
+    #[serde(default)]
+    pub net_rules: u32,
+    /// Known malicious IPs and domains loaded (threat intelligence feeds).
+    #[serde(default)]
+    pub net_indicators: u64,
 }
 
 /// How a scan ended.
@@ -307,6 +323,58 @@ pub struct FrozenProcess {
     pub started: u64,
     pub frozen_at: i64,
     pub alert: BehaviorAlert,
+}
+
+/// Reputation of a network connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetVerdict {
+    #[default]
+    Safe,
+    /// The process behaves suspiciously (behavior score, launched from Temp or Downloads).
+    Suspect,
+    /// The destination is a known malicious IP or domain.
+    Malicious,
+}
+
+/// An active outgoing TCP connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetConnection {
+    pub pid: u32,
+    pub process: String,
+    pub path: Option<String>,
+    pub remote_ip: String,
+    pub remote_port: u16,
+    /// From the local DNS cache, when known.
+    pub domain: Option<String>,
+    /// Still connecting (SYN sent), not yet established.
+    pub connecting: bool,
+    pub verdict: NetVerdict,
+    /// Why it is not safe: indicator name or behavior evidence.
+    pub reason: Option<String>,
+}
+
+/// What a network block rule matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetRuleKind {
+    /// Every outgoing connection of one executable.
+    App,
+    /// Every outgoing connection to one remote IP.
+    Ip,
+}
+
+/// A network block rule saved by the user, enforced by WFP while protection is active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetRule {
+    pub id: i64,
+    pub kind: NetRuleKind,
+    /// Lowercase executable path, or canonical IP address.
+    pub target: String,
+    pub added_at: i64,
+    /// Its WFP filters are in place right now.
+    #[serde(default)]
+    pub active: bool,
 }
 
 /// One event of the log.
@@ -458,6 +526,12 @@ mod tests {
             Call::SetGameMode { mode: GameModeSetting::Auto },
             json!({"method":"set_game_mode","params":{"mode":"auto"}}),
         );
+        roundtrip(
+            Call::NetBlock { target: "203.0.113.5".into() },
+            json!({"method":"net_block","params":{"target":"203.0.113.5"}}),
+        );
+        roundtrip(Call::NetUnblock { id: 3 }, json!({"method":"net_unblock","params":{"id":3}}));
+        roundtrip(Call::ListConnections, json!({"method":"list_connections"}));
         roundtrip(Call::ResumeProcess { pid: 42 }, json!({"method":"resume_process","params":{"pid":42}}));
         roundtrip(Call::ListBehaviorAlerts { limit: 50 }, json!({"method":"list_behavior_alerts","params":{"limit":50}}));
         // Phase 1 clients send no after_id.
@@ -498,6 +572,10 @@ mod tests {
         assert!(!Call::ListFrozen.requires_admin());
         assert!(Call::ResumeProcess { pid: 1 }.requires_admin());
         assert!(Call::KillQuarantine { pid: 1 }.requires_admin());
+        assert!(Call::NetBlock { target: "x".into() }.requires_admin());
+        assert!(Call::NetUnblock { id: 1 }.requires_admin());
+        assert!(!Call::ListConnections.requires_admin());
+        assert!(!Call::ListNetRules.requires_admin());
         assert!(!Call::SetGameMode { mode: GameModeSetting::On }.requires_admin());
         assert!(!Call::ReportFullscreen { active: true }.requires_admin());
     }

@@ -65,6 +65,13 @@
     freeze_skipped: ['ev_frozen', 'text-muted border-edge'],
     freeze_failed: ['ev_frozen', 'text-off border-off/40'],
     shield_started: ['ev_shield', 'text-safe border-safe/40'],
+    net_malicious: ['ev_network', 'text-off border-off/40'],
+    net_suspect: ['ev_network', 'text-pause border-pause/40'],
+    net_blocked: ['ev_network', 'text-active border-active/40'],
+    net_unblocked: ['ev_network', 'text-muted border-edge'],
+    net_iocs_updated: ['ev_network', 'text-safe border-safe/40'],
+    net_iocs_update_failed: ['ev_network', 'text-off border-off/40'],
+    wfp_error: ['ev_network', 'text-off border-off/40'],
     yara_rule_error: ['ev_yara', 'text-off border-off/40'],
   } as const
   const badge = (k: string): [string, string] =>

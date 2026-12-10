@@ -216,6 +216,12 @@
           <p class="text-off">{t('shield_off')}</p>
         {/if}
       </div>
+      <div class="col-span-2 flex items-center justify-between rounded-xl border border-edge bg-surface p-3">
+        <p class="text-muted">{t('net_card')}</p>
+        <p class="font-mono text-xs tabular-nums {st.net_rules ? 'text-off' : 'text-muted'}">
+          {t('net_card_value', { r: formatNumber(st.net_rules), i: formatNumber(st.net_indicators) })}
+        </p>
+      </div>
     </section>
   {/if}
 

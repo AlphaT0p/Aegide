@@ -1,7 +1,11 @@
-//! MalwareBazaar (abuse.ch) feed: hashes of the last 48 h, merged into the signature
-//! database at start and every 4 hours. Skipped in game mode and when disabled.
+//! abuse.ch feeds, skipped in game mode and when protection is disabled:
+//! - MalwareBazaar hashes of the last 48 h, merged into the signature database every 4 hours
+//!   (needs an abuse.ch Auth-Key);
+//! - network indicators (C2 IPs and domains) every 2 hours: Feodo Tracker (public), plus
+//!   ThreatFox and URLhaus when an Auth-Key is configured. Stored in SQLite, hot-reloaded.
 
 use crate::Core;
+use aegide_engine::netintel;
 use aegide_engine::now;
 use aegide_engine::sigdb::{Hash, parse_hex};
 use aegide_ipc::{ErrorCode, RpcError, State};
@@ -13,6 +17,15 @@ use std::time::Duration;
 pub const KEY_SETTING: &str = "abusech_auth_key";
 /// Setting holding the last successful download time.
 pub const UPDATED_SETTING: &str = "sig_updated_at";
+/// Setting holding the last successful network indicator download time.
+const NET_UPDATED_SETTING: &str = "net_iocs_updated_at";
+const NET_INTERVAL_SECS: i64 = 2 * 3600;
+/// Public C2 IP list (botnet controllers seen recently).
+const FEODO_URL: &str = "https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt";
+// shortcut: the ThreatFox "recent" file name is assumed from the documented URLhaus and
+// MalwareBazaar layout (the export list needs an abuse.ch login); a 404 is only logged.
+const THREATFOX_URL: &str = "https://threatfox-api.abuse.ch/v2/files/exports/{key}/recent.csv";
+const URLHAUS_URL: &str = "https://urlhaus-api.abuse.ch/v2/files/exports/{key}/recent.csv";
 const INTERVAL_SECS: i64 = 4 * 3600;
 const RETRY_SECS: i64 = 15 * 60;
 const MAX_BODY: u64 = 64 * 1024 * 1024;
@@ -24,6 +37,7 @@ const SIGNATURE_COLUMN: usize = 8;
 pub struct Feed {
     running: AtomicBool,
     last_attempt: AtomicI64,
+    net_last_attempt: AtomicI64,
     error: Mutex<Option<String>>,
 }
 
@@ -60,6 +74,9 @@ pub fn start(core: Arc<Core>) {
             if due(&core) {
                 run(&core);
             }
+            if net_due(&core) {
+                run_net(&core);
+            }
             std::thread::sleep(Duration::from_secs(60));
         }
     });
@@ -75,6 +92,56 @@ fn due(core: &Core) -> bool {
         && core.engine.setting(KEY_SETTING).is_some()
         && t - core.feed.last_attempt.load(Ordering::SeqCst) >= RETRY_SECS
         && updated_at(core).is_none_or(|u| t - u >= INTERVAL_SECS)
+}
+
+fn net_due(core: &Core) -> bool {
+    let t = now();
+    let updated = core.engine.setting(NET_UPDATED_SETTING).and_then(|u| u.parse::<i64>().ok());
+    core.ctrl.status().state != State::Disabled
+        && !core.game.is_active()
+        && t - core.feed.net_last_attempt.load(Ordering::SeqCst) >= RETRY_SECS
+        && updated.is_none_or(|u| t - u >= NET_INTERVAL_SECS)
+}
+
+/// Downloads every network indicator source; succeeds if at least one source did.
+fn run_net(core: &Core) {
+    core.feed.net_last_attempt.store(now(), Ordering::SeqCst);
+    let key = core.engine.setting(KEY_SETTING).filter(|k| valid_key(k));
+    let mut sources = vec![("FeodoTracker", FEODO_URL.to_string())];
+    if let Some(k) = &key {
+        sources.push(("ThreatFox", THREATFOX_URL.replace("{key}", k)));
+        sources.push(("URLhaus", URLHAUS_URL.replace("{key}", k)));
+    }
+    let (mut iocs, mut ok, mut failures) = (Vec::new(), Vec::new(), Vec::new());
+    for (name, url) in sources {
+        match fetch(&url, key.as_deref()) {
+            Ok(body) => {
+                let found = netintel::parse_feed(&body, name);
+                ok.push(format!("{name} {}", found.len()));
+                iocs.extend(found);
+            }
+            Err(e) => failures.push(format!("{name} : {e}")),
+        }
+    }
+    if ok.is_empty() {
+        core.engine.log("net_iocs_update_failed", &format!("Indicateurs réseau non mis à jour : {}", failures.join(" ; ")), None);
+        return;
+    }
+    match core.engine.merge_net_iocs(&iocs) {
+        Ok(added) => {
+            let _ = core.engine.set_setting(NET_UPDATED_SETTING, Some(&now().to_string()));
+            let mut msg = format!(
+                "Indicateurs réseau : {added} nouveaux ({}), {} au total",
+                ok.join(", "),
+                core.engine.net_indicators().len()
+            );
+            if !failures.is_empty() {
+                msg.push_str(&format!(" ; échec : {}", failures.join(" ; ")));
+            }
+            core.engine.log("net_iocs_updated", &msg, None);
+        }
+        Err(e) => core.engine.log("net_iocs_update_failed", &format!("Indicateurs réseau non enregistrés : {e}"), None),
+    }
 }
 
 /// Manual "update now": runs in the background, the status shows the result.
@@ -106,7 +173,13 @@ fn run(core: &Core) {
         .engine
         .setting(KEY_SETTING)
         .ok_or_else(|| "clé abuse.ch absente".to_string())
-        .and_then(|key| download(&key))
+        .and_then(|key| {
+            if !valid_key(&key) {
+                return Err("clé abuse.ch invalide".into());
+            }
+            // The key is part of the export URL (abuse.ch layout); never log the URL.
+            fetch(&format!("https://mb-api.abuse.ch/v2/files/exports/{key}/recent.csv"), Some(&key))
+        })
         .and_then(|body| {
             let entries = parse_feed(&body);
             if entries.is_empty() { Err("flux vide ou format inattendu".into()) } else { Ok(entries) }
@@ -133,22 +206,20 @@ fn run(core: &Core) {
     core.feed.running.store(false, Ordering::SeqCst);
 }
 
-fn download(key: &str) -> Result<String, String> {
+/// Downloads a feed. `key` (abuse.ch Auth-Key) is also sent as a header when set.
+/// Errors never contain the URL: it may hold the key.
+fn fetch(url: &str, key: Option<&str>) -> Result<String, String> {
     use ureq::tls::{TlsConfig, TlsProvider};
-    if !valid_key(key) {
-        return Err("clé abuse.ch invalide".into());
-    }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build())
         .timeout_global(Some(Duration::from_secs(120)))
         .build()
         .into();
-    // The key is part of the export URL (abuse.ch layout); never log the URL.
-    let url = format!("https://mb-api.abuse.ch/v2/files/exports/{key}/recent.csv");
-    let mut resp = agent
-        .get(&url)
-        .header("Auth-Key", key)
-        .header("User-Agent", concat!("Aegide/", env!("CARGO_PKG_VERSION")))
+    let mut req = agent.get(url).header("User-Agent", concat!("Aegide/", env!("CARGO_PKG_VERSION")));
+    if let Some(k) = key {
+        req = req.header("Auth-Key", k);
+    }
+    let mut resp = req
         .call()
         .map_err(|e| match e {
             ureq::Error::StatusCode(401 | 403) => "clé abuse.ch refusée".to_string(),
@@ -158,27 +229,13 @@ fn download(key: &str) -> Result<String, String> {
     resp.body_mut().with_config().limit(MAX_BODY).read_to_string().map_err(|_| "lecture du flux interrompue".into())
 }
 
-/// Splits one CSV line, honouring double quotes (file names may contain commas).
-fn split_csv(line: &str) -> Vec<String> {
-    let (mut fields, mut cur, mut quoted) = (Vec::new(), String::new(), false);
-    for c in line.chars() {
-        match c {
-            '"' => quoted = !quoted,
-            ',' if !quoted => fields.push(std::mem::take(&mut cur).trim().to_string()),
-            _ => cur.push(c),
-        }
-    }
-    fields.push(cur.trim().to_string());
-    fields
-}
-
 /// Accepts the CSV export (hash + family) and plain one-hash-per-line text.
 pub fn parse_feed(body: &str) -> Vec<(Hash, String)> {
     body.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .filter_map(|line| {
-            let fields = split_csv(line);
+            let fields = netintel::split_csv(line);
             // SHA-256 is the only 64-hex column (md5 32, sha1 40, imphash 32).
             let hash = fields.iter().find_map(|f| parse_hex(&f.to_ascii_lowercase()))?;
             let family = fields

@@ -81,6 +81,8 @@ impl Controller {
             yara_rules: 0,
             ransomware_shield: false,
             canaries: 0,
+            net_rules: 0,
+            net_indicators: 0,
         }
     }
 
