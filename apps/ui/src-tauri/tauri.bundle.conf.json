@@ -1,5 +1,8 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "build": {
+    "beforeBuildCommand": "node scripts/prepare-sidecar.mjs && npm run build"
+  },
   "bundle": {
     "externalBin": ["binaries/aegide-service"],
     "createUpdaterArtifacts": true
