@@ -28,9 +28,12 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+/// Maximum number of pipe instances, including the listener.
+const MAX_PIPE_INSTANCES: u32 = 32;
 
 /// SYSTEM, Administrators and the pipe's owner: full control.
 /// Interactive users: connect + read + write data only (no new pipe instances).
@@ -78,11 +81,13 @@ pub fn serve(core: Arc<Core>) -> io::Result<()> {
                 continue;
             }
             let core = core.clone();
-            let raw = h as usize;
-            std::thread::spawn(move || {
-                // File takes ownership and closes the handle on drop.
-                handle_client(unsafe { File::from_raw_handle(raw as HANDLE) }, &core)
-            });
+            // Own the handle before spawning so a failed spawn closes it too.
+            let pipe = unsafe { File::from_raw_handle(h) };
+            if let Err(e) = std::thread::Builder::new().name("pipe-client".into()).spawn(move || {
+                handle_client(pipe, &core)
+            }) {
+                eprintln!("[aegide] pipe client thread failed: {e}");
+            }
         }
     })?;
     Ok(())
@@ -101,7 +106,7 @@ fn create_instance(sd: usize, first: bool) -> io::Result<HANDLE> {
             wide(&aegide_ipc::pipe_name()).as_ptr(),
             open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES,
+            MAX_PIPE_INSTANCES,
             4096,
             4096,
             0,
@@ -111,26 +116,27 @@ fn create_instance(sd: usize, first: bool) -> io::Result<HANDLE> {
     if h == INVALID_HANDLE_VALUE { Err(io::Error::last_os_error()) } else { Ok(h) }
 }
 
+/// Accept only complete newline-delimited frames within the request limit.
+fn complete_request(line: &str) -> bool {
+    line.ends_with('\n') && line.len() as u64 <= MAX_REQUEST
+}
+
 fn handle_client(pipe: File, core: &Arc<Core>) {
+    // The IPC client opens a fresh connection for each call.
     let mut reader = BufReader::new(&pipe);
-    loop {
-        let mut line = String::new();
-        match (&mut reader).take(MAX_REQUEST).read_line(&mut line) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-        let too_long = line.len() as u64 >= MAX_REQUEST && !line.ends_with('\n');
-        let resp = if too_long {
-            error_response(0, ErrorCode::BadRequest, "requête trop longue".into())
-        } else {
-            dispatch(&line, &pipe, core)
-        };
-        let mut out = serde_json::to_string(&resp).expect("response serializes");
-        out.push('\n');
-        if (&pipe).write_all(out.as_bytes()).is_err() || too_long {
-            return;
-        }
+    let mut line = String::new();
+    match (&mut reader).take(MAX_REQUEST).read_line(&mut line) {
+        Ok(0) | Err(_) => return,
+        Ok(_) => {}
     }
+    let resp = if complete_request(&line) {
+        dispatch(&line, &pipe, core)
+    } else {
+        error_response(0, ErrorCode::BadRequest, "requête incomplète ou trop longue".into())
+    };
+    let mut out = serde_json::to_string(&resp).expect("response serializes");
+    out.push('\n');
+    let _ = (&pipe).write_all(out.as_bytes());
 }
 
 fn dispatch(line: &str, pipe: &File, core: &Arc<Core>) -> Response {
@@ -337,8 +343,20 @@ fn client_is_admin(pipe: HANDLE) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_ui_path;
+    use super::{complete_request, is_ui_path, MAX_REQUEST};
     use std::path::Path;
+
+    #[test]
+    fn request_requires_complete_bounded_frame() {
+        assert!(complete_request("{}\n"));
+        assert!(!complete_request("{}"));
+        assert!(!complete_request(""));
+        let mut frame = "x".repeat(MAX_REQUEST as usize - 1);
+        frame.push('\n');
+        assert!(complete_request(&frame));
+        frame.insert(0, 'x');
+        assert!(!complete_request(&frame));
+    }
 
     #[test]
     fn only_the_ui_next_to_the_service_may_report_fullscreen() {
