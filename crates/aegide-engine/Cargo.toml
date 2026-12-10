@@ -1,10 +1,10 @@
 [package]
 name = "aegide-engine"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 
 [dependencies]
-aegide-ipc = { version = "0.3.1", path = "../aegide-ipc" }
+aegide-ipc = { version = "0.4.0", path = "../aegide-ipc" }
 aes-gcm = "0.11.1"
 getrandom = "0.4.4"
 memmap2 = "0.9.12"

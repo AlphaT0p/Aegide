@@ -46,7 +46,7 @@ priority, never interrupts a game, and can always be fully turned off by an admi
 - **Fully disableable**: pause, disable, or set the registry kill switch
   `HKLM\SOFTWARE\Aegide\EmergencyDisable` (DWORD 1). Lowering protection needs admin rights.
 - **Bilingual interface**: English and French, following the Windows language by default.
-- **Tiny footprint**: a **~4.5 MB** installer, signed auto-updates.
+- **Tiny footprint**: a **~9 MB** installer (8.94 MiB for 0.4.0), signed auto-updates.
 
 ## Screenshots
 
