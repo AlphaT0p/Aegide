@@ -30,7 +30,7 @@ fn invalid(msg: &str) -> io::Error {
 
 /// Reject reparse points in existing path components. The vault directory must
 /// also remain protected by its ACL; this check alone is not race-proof.
-fn reject_reparse_points(path: &Path) -> io::Result<()> {
+pub(crate) fn reject_reparse_points(path: &Path) -> io::Result<()> {
     for component in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
         match fs::symlink_metadata(component) {
             Ok(meta) if meta.file_attributes() & 0x400 != 0 => {
@@ -71,7 +71,7 @@ impl Vault {
 
     fn item_path(&self, id: &str) -> io::Result<PathBuf> {
         // ids are generated hex; anything else could escape the quarantine directory.
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(invalid("identifiant de quarantaine invalide"));
         }
         let path = self.dir.join(format!("{id}.bin"));
@@ -102,7 +102,15 @@ impl Vault {
 
     /// Decrypts an item.
     pub fn load(&self, id: &str) -> io::Result<Vec<u8>> {
-        let raw = fs::read(self.item_path(id)?)?;
+        let path = self.item_path(id)?;
+        let file = fs::File::open(path)?;
+        let mut raw = Vec::new();
+        // Bound memory even if the stored object was replaced or corrupted.
+        let limit = crate::MAX_FILE_SIZE + NONCE as u64 + 16;
+        io::Read::read_to_end(&mut io::Read::take(file, limit + 1), &mut raw)?;
+        if raw.len() as u64 > limit {
+            return Err(invalid("élément de quarantaine trop volumineux"));
+        }
         if raw.len() < NONCE {
             return Err(invalid("élément de quarantaine tronqué"));
         }

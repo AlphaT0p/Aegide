@@ -131,6 +131,7 @@ impl Engine {
             fs::create_dir_all(data_dir)?;
         }
         let qdir = data_dir.join("quarantine");
+        vault::reject_reparse_points(&qdir)?;
         fs::create_dir_all(&qdir)?;
         // Custom YARA rules: inside the data directory, so only administrators can add some.
         fs::create_dir_all(data_dir.join("rules"))?;
@@ -570,11 +571,21 @@ impl Engine {
             self.log("quarantine_failed", &format!("Mise en quarantaine impossible ({threat}) : {e}"), Some(&shown));
             EngineError::Failed(format!("mise en quarantaine impossible : {e}"))
         };
-        let size = fs::metadata(path).map_err(fail)?.len();
+        vault::reject_reparse_points(path).map_err(fail)?;
+        let metadata = fs::metadata(path).map_err(fail)?;
+        if !metadata.is_file() {
+            return Err(fail(io::Error::other("fichier ordinaire requis")));
+        }
+        let size = metadata.len();
         if size > MAX_FILE_SIZE {
             return Err(fail(io::Error::other("fichier trop volumineux")));
         }
-        let data = fs::read(path).map_err(fail)?;
+        let file = fs::File::open(path).map_err(fail)?;
+        let mut data = Vec::new();
+        io::Read::read_to_end(&mut io::Read::take(file, MAX_FILE_SIZE + 1), &mut data).map_err(fail)?;
+        if data.len() as u64 > MAX_FILE_SIZE {
+            return Err(fail(io::Error::other("fichier trop volumineux")));
+        }
         let id = self.vault.store(&data).map_err(fail)?;
         let item = QuarantineItem {
             id,
@@ -617,13 +628,18 @@ impl Engine {
         let _update = lock(&self.quarantine_update);
         let item = self.item(id)?;
         let dest = Path::new(&item.original_path);
+        vault::reject_reparse_points(dest)?;
         if dest.exists() {
             return Err(EngineError::Invalid(format!("un fichier existe déjà à {}", item.original_path)));
         }
         let data = self.vault.load(id)?;
+        if data.len() as u64 != item.size || sigdb::to_hex(&sigdb::sha256(&data)) != item.sha256 {
+            return Err(EngineError::Invalid("intégrité de la quarantaine invalide".into()));
+        }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
+        vault::reject_reparse_points(dest)?;
         let mut file = fs::File::create_new(dest)?;
         let written = io::Write::write_all(&mut file, &data)
             .and_then(|()| file.sync_all());
@@ -850,6 +866,21 @@ mod tests {
         assert_eq!(json.len(), kinds.len());
         drop(engine);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupted_quarantine_is_not_restored() {
+        let root = temp_dir("corrupted-vault");
+        let engine = Engine::open(&root.join("data"), false).unwrap();
+        let original = root.join("sample.txt");
+        fs::write(&original, b"harmless sample").unwrap();
+        let item = engine.quarantine_file(&original, "Test").unwrap();
+        fs::write(root.join("data").join("quarantine").join(format!("{}.bin", item.id)), b"corrupt").unwrap();
+        assert!(engine.restore(&item.id).is_err());
+        assert!(!original.exists());
+        assert_eq!(engine.list_quarantine().unwrap().len(), 1);
+        drop(engine);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
