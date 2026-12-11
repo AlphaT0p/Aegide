@@ -1,7 +1,7 @@
 //! Replays an admin-only call as `aegide-service --<command> ...` through UAC.
 
 use crate::UiError;
-use aegide_ipc::{Call, Target};
+use aegide_ipc::{Call, GameModeSetting, Target};
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -32,13 +32,28 @@ fn cli_args(call: &Call) -> Result<String, UiError> {
         Call::RemoveAllowlist { sha256 } => format!("--unallow {}", hex_id(sha256)?),
         Call::ResumeProcess { pid } => format!("--resume {pid}"),
         Call::KillQuarantine { pid } => format!("--kill-quarantine {pid}"),
+        // Quoted: paths have spaces. Windows paths cannot contain '"'; refuse it anyway.
+        Call::NetBlock { target } if !target.contains('"') && !target.ends_with('\\') => {
+            format!("--net-block \"{target}\"")
+        }
+        Call::NetUnblock { id } => format!("--net-unblock {id}"),
+        Call::SetGameMode { mode } => format!("--game-mode {}", match mode {
+            GameModeSetting::Auto => "auto",
+            GameModeSetting::On => "on",
+            GameModeSetting::Off => "off",
+        }),
         _ => return Err(UiError::new("error", "action sans élévation possible")),
     })
 }
 
 /// Replays `call` as an elevated CLI command (UAC prompt) and waits for it.
 pub fn run(call: &Call) -> Result<(), UiError> {
-    let args = cli_args(call)?;
+    run_args(&cli_args(call)?)
+}
+
+/// Runs `aegide-service <args>` elevated (UAC prompt) and waits for it (30 s at most).
+/// `args` must be a constant or come from `cli_args` (validated).
+pub fn run_args(args: &str) -> Result<(), UiError> {
     // The installer puts aegide-service.exe (sidecar) next to the UI exe, as does cargo in target\.
     let exe = std::env::current_exe()
         .map_err(|e| UiError::new("error", e.to_string()))?
@@ -49,7 +64,7 @@ pub fn run(call: &Call) -> Result<(), UiError> {
 
     let verb = wide(OsStr::new("runas"));
     let file = wide(exe.as_os_str());
-    let params = wide(OsStr::new(&args));
+    let params = wide(OsStr::new(args));
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
     info.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -69,7 +84,8 @@ pub fn run(call: &Call) -> Result<(), UiError> {
 
     let mut code: u32 = 1;
     unsafe {
-        if WaitForSingleObject(info.hProcess, 15_000) == WAIT_OBJECT_0 {
+        // A restart waits up to 10 s for the stop, then 10 s for the start.
+        if WaitForSingleObject(info.hProcess, 30_000) == WAIT_OBJECT_0 {
             GetExitCodeProcess(info.hProcess, &mut code);
         }
         CloseHandle(info.hProcess);
@@ -95,5 +111,12 @@ mod tests {
         assert_eq!(cli_args(&Call::RemoveAllowlist { sha256: "ab".into() }).unwrap(), "--unallow ab");
         assert_eq!(cli_args(&Call::ResumeProcess { pid: 42 }).unwrap(), "--resume 42");
         assert_eq!(cli_args(&Call::KillQuarantine { pid: 7 }).unwrap(), "--kill-quarantine 7");
+        assert_eq!(
+            cli_args(&Call::NetBlock { target: r"C:\Program Files\x\a.exe".into() }).unwrap(),
+            r#"--net-block "C:\Program Files\x\a.exe""#
+        );
+        assert!(cli_args(&Call::NetBlock { target: r#"a" --set-state disabled"#.into() }).is_err());
+        assert_eq!(cli_args(&Call::NetUnblock { id: 3 }).unwrap(), "--net-unblock 3");
+        assert_eq!(cli_args(&Call::SetGameMode { mode: GameModeSetting::On }).unwrap(), "--game-mode on");
     }
 }

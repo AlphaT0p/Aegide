@@ -1,60 +1,107 @@
 <script lang="ts">
   import { getVersion } from '@tauri-apps/api/app'
   import { invoke } from '@tauri-apps/api/core'
-  import { ask } from '@tauri-apps/plugin-dialog'
-  import { relaunch } from '@tauri-apps/plugin-process'
-  import { check } from '@tauri-apps/plugin-updater'
+  import { listen } from '@tauri-apps/api/event'
   import { onMount } from 'svelte'
   import Behavior from './lib/Behavior.svelte'
+  import Network from './lib/Network.svelte'
   import Dashboard from './lib/Dashboard.svelte'
   import Logs from './lib/Logs.svelte'
   import Quarantine from './lib/Quarantine.svelte'
   import Scan from './lib/Scan.svelte'
   import { errorText, i18n, setLang, t, type Lang } from './lib/i18n.svelte'
-  import { service, startPolling } from './lib/service.svelte'
+  import { sleep } from './lib/api'
+  import { refresh, service, startPolling } from './lib/service.svelte'
 
-  type Page = 'dashboard' | 'scan' | 'behavior' | 'quarantine' | 'logs'
+  type UpdateState =
+    | { kind: 'idle' | 'checking' | 'installing' | 'no_release' }
+    | { kind: 'downloading'; percent: number }
+    | { kind: 'up_to_date' | 'ready'; version: string }
+    | { kind: 'error'; message: string }
+  type Prefs = { auto_update: boolean; autostart: boolean }
+
+  type Page = 'dashboard' | 'scan' | 'behavior' | 'network' | 'quarantine' | 'logs'
   let page = $state<Page>('dashboard')
   let appVersion = $state('')
-  let update = $state({ busy: false, msg: '' })
+  let note = $state('')
+  // Driven by the tray process (src-tauri/src/update.rs), which also checks in the background.
+  let upd = $state<UpdateState>({ kind: 'idle' })
+  let prefs = $state<Prefs | null>(null)
 
   onMount(() => {
     getVersion().then((v) => (appVersion = v)).catch(() => {})
-    return startPolling()
+    invoke<UpdateState>('update_state').then((s) => (upd = s)).catch(() => {})
+    invoke<Prefs>('get_prefs').then((p) => (prefs = p)).catch(() => {})
+    const unlisten = listen<UpdateState>('update-state', (e) => (upd = e.payload))
+    const stop = startPolling()
+    return () => {
+      stop()
+      unlisten.then((f) => f())
+    }
+  })
+
+  const updBusy = $derived(upd.kind === 'checking' || upd.kind === 'downloading' || upd.kind === 'installing')
+  const updLabel = $derived.by(() => {
+    switch (upd.kind) {
+      case 'checking':
+        return t('update_searching')
+      case 'downloading':
+        return t('update_downloading', { p: upd.percent })
+      case 'installing':
+        return t('update_installing')
+      case 'up_to_date':
+        return t('update_latest', { v: upd.version })
+      case 'no_release':
+        return t('update_none_published')
+      case 'error':
+        return t('update_error')
+      case 'ready':
+        return t('update_install', { v: upd.version })
+      default:
+        return t('check_updates')
+    }
   })
 
   async function checkUpdates() {
-    update = { busy: true, msg: t('update_searching') }
+    note = ''
+    await invoke('check_updates').catch((e) => (note = errorText(e)))
+  }
+
+  async function setPref(cmd: 'set_auto_update' | 'set_autostart', on: boolean) {
+    note = ''
     try {
-      const u = await check()
-      if (!u) {
-        update = { busy: false, msg: t('update_latest', { v: appVersion }) }
-        return
-      }
-      const ok = await ask(t('update_ask', { v: u.version }), { title: t('update_title'), kind: 'info' })
-      if (!ok) {
-        update = { busy: false, msg: t('update_available', { v: u.version }) }
-        return
-      }
-      update = { busy: true, msg: t('update_downloading') }
-      await u.downloadAndInstall()
-      await relaunch()
+      prefs = await invoke<Prefs>(cmd, { on })
     } catch (e) {
-      // tauri-plugin-updater: HTTP 404 on latest.json gives ReleaseNotFound
-      // ("Could not fetch a valid release JSON"); other errors are network/TLS/signature.
-      const text = String(e)
-      update = text.includes('valid release JSON')
-        ? { busy: false, msg: t('update_none_published') }
-        : { busy: false, msg: t('update_network_error', { e: text }) }
+      note = String(e)
+    }
+  }
+
+  let restarting = $state(false)
+  async function restartService() {
+    note = ''
+    restarting = true
+    try {
+      await invoke('restart_service')
+      // The pipe comes back a moment after the service reports "running".
+      for (let i = 0; i < 30; i++) {
+        await refresh()
+        if (service.link === 'online') break
+        await sleep(500)
+      }
+      note = t(service.link === 'online' ? 'service_restarted' : 'service_restart_late')
+    } catch (e) {
+      note = errorText(e)
+    } finally {
+      restarting = false
     }
   }
 
   async function testNotification() {
     try {
       await invoke('test_notification', { title: t('test_notification_title'), body: t('test_notification_body') })
-      update = { busy: false, msg: t('test_notification_sent') }
+      note = t('test_notification_sent')
     } catch (e) {
-      update = { busy: false, msg: errorText(e) }
+      note = errorText(e)
     }
   }
 
@@ -68,6 +115,11 @@
     { id: 'dashboard', label: 'nav_dashboard', icon: 'M12 3l7 3v6c0 4.5-3 7.6-7 9-4-1.4-7-4.5-7-9V6l7-3z' },
     { id: 'scan', label: 'nav_scan', icon: 'M11 4a7 7 0 1 0 0 14a7 7 0 0 0 0-14zM20 20l-4-4' },
     { id: 'behavior', label: 'nav_behavior', icon: 'M3 12h4l3-8 4 16 3-8h4' },
+    {
+      id: 'network',
+      label: 'nav_network',
+      icon: 'M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18zM3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3z',
+    },
     { id: 'quarantine', label: 'nav_quarantine', icon: 'M4 7h16v13H4zM9 7V4h6v3M9 12h6' },
     { id: 'logs', label: 'nav_logs', icon: 'M5 4h14v16H5zM9 9h6M9 13h6M9 17h3' },
   ] as const
@@ -136,12 +188,39 @@
       </div>
       <button
         type="button"
-        disabled={update.busy}
+        disabled={updBusy}
         onclick={checkUpdates}
-        class="rounded-lg border border-edge px-2 py-1.5 text-left font-sans text-xs text-text transition enabled:hover:border-active enabled:hover:text-active focus-visible:outline-2 focus-visible:outline-active disabled:opacity-50"
+        aria-live="polite"
+        title={upd.kind === 'error' ? upd.message : undefined}
+        class="rounded-lg border border-edge px-2 py-1.5 text-left font-sans text-xs text-text tabular-nums transition enabled:hover:border-active enabled:hover:text-active focus-visible:outline-2 focus-visible:outline-active disabled:opacity-50"
       >
-        {t('check_updates')}
+        {updLabel}
       </button>
+      <button
+        type="button"
+        disabled={restarting}
+        onclick={restartService}
+        class="flex items-center gap-1.5 rounded-lg border border-edge px-2 py-1.5 text-left font-sans text-xs text-text transition enabled:hover:border-pause enabled:hover:text-pause focus-visible:outline-2 focus-visible:outline-pause disabled:opacity-50"
+      >
+        {restarting ? t('service_restarting') : t('restart_service')}
+        <svg class="size-3 opacity-60" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" />
+        </svg>
+        <span class="sr-only">{t('admin_hint')}</span>
+      </button>
+      {#if prefs}
+        {#each [{ cmd: 'set_auto_update', label: 'auto_updates', on: prefs.auto_update }, { cmd: 'set_autostart', label: 'autostart', on: prefs.autostart }] as const as p (p.cmd)}
+          <label class="flex cursor-pointer items-center gap-2 font-sans text-[11px] text-muted hover:text-text">
+            <input
+              type="checkbox"
+              checked={p.on}
+              onchange={(e) => setPref(p.cmd, e.currentTarget.checked)}
+              class="accent-(--color-active) focus-visible:outline-2 focus-visible:outline-active"
+            />
+            {t(p.label)}
+          </label>
+        {/each}
+      {/if}
       <button
         type="button"
         onclick={testNotification}
@@ -149,7 +228,7 @@
       >
         {t('test_notification')}
       </button>
-      {#if update.msg}<p aria-live="polite">{update.msg}</p>{/if}
+      {#if note}<p aria-live="polite">{note}</p>{/if}
     </div>
   </nav>
 
@@ -160,6 +239,8 @@
       <Scan />
     {:else if page === 'behavior'}
       <Behavior />
+    {:else if page === 'network'}
+      <Network />
     {:else if page === 'quarantine'}
       <Quarantine />
     {:else}

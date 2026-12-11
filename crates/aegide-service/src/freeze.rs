@@ -31,7 +31,7 @@ pub fn may_freeze(node: &ProcNode, sabotage: bool, env: &Env) -> Result<(), &'st
     if node.pid <= 4 || node.pid == std::process::id() || NEVER_FREEZE.contains(&name.as_str()) {
         return Err("processus critique de Windows ou d'Aegide");
     }
-    if env.is_exempt(&name) {
+    if !sabotage && env.is_exempt(node) {
         return Err("jeu, lanceur ou anti-triche en liste blanche");
     }
     if node.path.is_empty() {
@@ -170,7 +170,7 @@ mod tests {
     use super::*;
 
     fn env() -> Env {
-        Env::new(r"C:\Windows", &[r"C:\Program Files".into()], &["eldenring.exe".into()])
+        Env::new(r"C:\Windows", &[r"C:\Program Files".into(), r"C:\Program Files (x86)".into()], &["eldenring.exe".into()])
     }
 
     fn node(pid: u32, path: &str) -> ProcNode {
@@ -219,8 +219,11 @@ mod tests {
             r"C:\Program Files\Riot Vanguard\vgc.exe",
             r"D:\Games\ELDEN RING\eldenring.exe",
         ] {
-            assert!(may_freeze(&node(700, p), true, &e).is_err(), "{p}");
+            assert!(may_freeze(&node(700, p), false, &e).is_err(), "{p}");
+            // Explicit sabotage wins over the exemption.
+            assert!(may_freeze(&node(700, p), true, &e).is_ok(), "{p}");
         }
+        assert!(may_freeze(&node(702, r"C:\Users\bob\Downloads\steam.exe"), false, &e).is_ok());
         assert!(may_freeze(&node(701, r"C:\Users\bob\Downloads\invoice.exe"), false, &e).is_ok());
         assert!(may_freeze(&node(702, ""), false, &e).is_err(), "unknown path");
     }

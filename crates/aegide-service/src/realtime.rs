@@ -4,7 +4,7 @@
 //! process tree and scored by the behavior engine (`behavior.rs`).
 
 use crate::behavior::{self, Assessment, Env, ProcNode, ProcessTree};
-use crate::{Core, apply_game_mode, freeze, game, shield};
+use crate::{Core, apply_game_mode, freeze, game, network, shield};
 use aegide_engine::{Verdict, scan, win};
 use aegide_ipc::{BehaviorAlert, State};
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -51,10 +51,11 @@ pub fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
 /// Starts the folder watchers, the process monitor and the anti-ransomware shield
 /// (background priority threads).
 pub fn start(core: Arc<Core>) {
-    let env = Arc::new(Env::current(&game::load_game_list(&core.data_dir)));
+    let env = core.env.clone();
     let jobs = analysis_worker(core.clone());
     freeze::restore(&core);
     shield::start(core.clone(), env.clone(), jobs.clone());
+    network::start(core.clone(), jobs.clone());
     let (tx, rx) = mpsc::channel::<PathBuf>();
     let mut watchers = Vec::new();
     // shortcut: folders are listed once at start; a profile created later is watched

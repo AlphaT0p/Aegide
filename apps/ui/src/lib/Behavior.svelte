@@ -77,7 +77,7 @@
               {#if f.alert.path}· <span title={f.alert.path}>{shortPath(f.alert.path, 70)}</span>{/if}
             </p>
             <ul class="flex flex-col gap-1 text-xs">
-              {#each f.alert.reasons as r (r.rule + r.evidence)}
+              {#each f.alert.reasons as r, i (r.rule + r.evidence + i)}
                 <li class="flex gap-2">
                   <span class="w-10 shrink-0 text-right font-mono text-off tabular-nums">+{r.points}</span>
                   <span class="shrink-0">{ruleLabel(r.rule)}</span>
@@ -141,7 +141,7 @@
               {#if a.path}· <span title={a.path}>{shortPath(a.path, 70)}</span>{/if}
             </p>
             <ul class="mt-2 flex flex-col gap-1 text-xs">
-              {#each a.reasons as r (r.rule + r.evidence)}
+              {#each a.reasons as r, i (r.rule + r.evidence + i)}
                 <li class="flex gap-2">
                   <span class="w-10 shrink-0 text-right font-mono text-(--tone) tabular-nums">+{r.points}</span>
                   <span class="shrink-0">{ruleLabel(r.rule)}</span>

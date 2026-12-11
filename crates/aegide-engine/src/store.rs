@@ -1,6 +1,7 @@
-//! SQLite storage: hash cache, quarantine index, allowlist, event log, settings.
+//! SQLite storage: hash cache, quarantine index, allowlist, event log, settings, network
+//! indicators and network block rules.
 
-use aegide_ipc::{AllowlistItem, BehaviorAlert, LogEntry, QuarantineItem};
+use aegide_ipc::{AllowlistItem, BehaviorAlert, LogEntry, NetRule, NetRuleKind, QuarantineItem};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -21,6 +22,10 @@ CREATE TABLE IF NOT EXISTS allowlist (sha256 TEXT PRIMARY KEY, added_at INTEGER 
 CREATE TABLE IF NOT EXISTS behavior_alerts (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, alert TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS net_iocs (value TEXT PRIMARY KEY, threat TEXT NOT NULL, seen_at INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS net_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, target TEXT NOT NULL UNIQUE, added_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
     kind TEXT NOT NULL, message TEXT NOT NULL, path TEXT
@@ -39,13 +44,15 @@ pub struct Store {
     conn: Mutex<Connection>,
 }
 
-/// A hashed file: (path, size, mtime, sha256, YARA generation it was found clean with,
+/// A hashed file: (path, size, mtime, NTFS change time, sha256, YARA generation it was found clean with,
 /// 0 if never matched). Unchanged files are never re-read: their hash is looked up again in
 /// the current signature database, and YARA runs again only when the rules changed.
-pub type CacheRow = (String, i64, i64, [u8; 32], i64);
+pub type CacheRow = (String, i64, i64, i64, [u8; 32], i64);
 
 /// Alerts kept in the database; older ones are pruned.
 const MAX_ALERTS: i64 = 1000;
+/// A network indicator no feed reported for this long is dropped (C2 servers move fast).
+const IOC_TTL_SECS: i64 = 30 * 24 * 3600;
 
 impl Store {
     /// Opens or creates the database and migrates its schema.
@@ -56,6 +63,8 @@ impl Store {
         let _ = conn.execute_batch("ALTER TABLE allowlist ADD COLUMN path TEXT; ALTER TABLE allowlist ADD COLUMN threat TEXT;");
         // v0.4: YARA generation per cached file.
         let _ = conn.execute_batch("ALTER TABLE hash_cache ADD COLUMN yara INTEGER NOT NULL DEFAULT 0;");
+        // v0.4.1: NTFS change time in the key. Old rows keep 0, never match, and are rehashed once.
+        let _ = conn.execute_batch("ALTER TABLE hash_cache ADD COLUMN ctime INTEGER NOT NULL DEFAULT 0;");
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -64,12 +73,12 @@ impl Store {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Hash and YARA generation of an unchanged file (same path, size and modification time).
-    pub fn cached_hash(&self, path: &str, size: i64, mtime: i64) -> Option<([u8; 32], i64)> {
+    /// Hash and YARA generation of an unchanged file (same path, size, modification and change time).
+    pub fn cached_hash(&self, path: &str, size: i64, mtime: i64, ctime: i64) -> Option<([u8; 32], i64)> {
         self.db()
             .query_row(
-                "SELECT sha256, yara FROM hash_cache WHERE path = ?1 AND size = ?2 AND mtime = ?3",
-                params![path, size, mtime],
+                "SELECT sha256, yara FROM hash_cache WHERE path = ?1 AND size = ?2 AND mtime = ?3 AND ctime = ?4",
+                params![path, size, mtime, ctime],
                 |r| Ok((r.get::<_, [u8; 32]>(0)?, r.get::<_, i64>(1)?)),
             )
             .optional()
@@ -83,10 +92,10 @@ impl Store {
         let tx = db.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO hash_cache (path, size, mtime, sha256, yara) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT OR REPLACE INTO hash_cache (path, size, mtime, ctime, sha256, yara) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
-            for (path, size, mtime, hash, yara) in rows {
-                stmt.execute(params![path, size, mtime, hash, yara])?;
+            for (path, size, mtime, ctime, hash, yara) in rows {
+                stmt.execute(params![path, size, mtime, ctime, hash, yara])?;
             }
         }
         tx.commit()
@@ -224,6 +233,67 @@ impl Store {
             .flatten()
             .is_some()
     }
+}
+
+impl Store {
+    /// Adds or refreshes network indicators, drops expired ones. Returns how many are new.
+    pub fn merge_iocs(&self, iocs: &[(String, String)]) -> rusqlite::Result<usize> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let mut added = 0;
+        {
+            let t = now();
+            let mut insert = tx.prepare_cached("INSERT OR IGNORE INTO net_iocs (value, threat, seen_at) VALUES (?1, ?2, ?3)")?;
+            let mut touch = tx.prepare_cached("UPDATE net_iocs SET seen_at = ?2 WHERE value = ?1")?;
+            for (value, threat) in iocs {
+                added += insert.execute(params![value, threat, t])?;
+                touch.execute(params![value, t])?;
+            }
+            tx.execute("DELETE FROM net_iocs WHERE seen_at < ?1", [t - IOC_TTL_SECS])?;
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
+    /// Every stored network indicator: (value, threat).
+    pub fn iocs(&self) -> rusqlite::Result<Vec<(String, String)>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT value, threat FROM net_iocs")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// Saves a block rule; an existing rule for the same target is returned as is.
+    pub fn add_net_rule(&self, kind: NetRuleKind, target: &str) -> rusqlite::Result<NetRule> {
+        let kind_s = if kind == NetRuleKind::App { "app" } else { "ip" };
+        self.db().execute(
+            "INSERT OR IGNORE INTO net_rules (kind, target, added_at) VALUES (?1, ?2, ?3)",
+            params![kind_s, target, now()],
+        )?;
+        self.db().query_row("SELECT id, kind, target, added_at FROM net_rules WHERE target = ?1", [target], row_to_rule)
+    }
+
+    /// Most recent first.
+    pub fn net_rules(&self) -> rusqlite::Result<Vec<NetRule>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT id, kind, target, added_at FROM net_rules ORDER BY id DESC")?;
+        let rows = stmt.query_map([], row_to_rule)?;
+        rows.collect()
+    }
+
+    /// Returns the removed rule, if it existed.
+    pub fn remove_net_rule(&self, id: i64) -> rusqlite::Result<Option<NetRule>> {
+        let db = self.db();
+        let rule =
+            db.query_row("SELECT id, kind, target, added_at FROM net_rules WHERE id = ?1", [id], row_to_rule).optional()?;
+        db.execute("DELETE FROM net_rules WHERE id = ?1", [id])?;
+        Ok(rule)
+    }
+}
+
+fn row_to_rule(r: &rusqlite::Row<'_>) -> rusqlite::Result<NetRule> {
+    let kind = if r.get::<_, String>(1)? == "app" { NetRuleKind::App } else { NetRuleKind::Ip };
+    Ok(NetRule { id: r.get(0)?, kind, target: r.get(2)?, added_at: r.get(3)?, active: false })
 }
 
 fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<LogEntry> {

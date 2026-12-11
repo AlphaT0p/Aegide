@@ -3,19 +3,20 @@
 use crate::{Core, apply_game_mode, feed, full_status, wide};
 use aegide_engine::EngineError;
 use aegide_ipc::{
-    CLIENT_ACCESS, Call, ErrorCode, MAX_REQUEST, Outcome, Request, Response, RpcError,
+    CLIENT_ACCESS, Call, ErrorCode, MAX_REQUEST, NetRule, NetRuleKind, Outcome, Request, Response, RpcError,
     State, Target,
 };
 use serde::Serialize;
 use serde_json::Value;
 use std::ffi::c_void;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
+use std::path::Path;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -26,10 +27,15 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PIPE_NOWAIT, SetNamedPipeHandleState,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+/// Maximum number of pipe instances, including the listener.
+const MAX_PIPE_INSTANCES: u32 = 32;
+const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// SYSTEM, Administrators and the pipe's owner: full control.
 /// Interactive users: connect + read + write data only (no new pipe instances).
@@ -77,11 +83,13 @@ pub fn serve(core: Arc<Core>) -> io::Result<()> {
                 continue;
             }
             let core = core.clone();
-            let raw = h as usize;
-            std::thread::spawn(move || {
-                // File takes ownership and closes the handle on drop.
-                handle_client(unsafe { File::from_raw_handle(raw as HANDLE) }, &core)
-            });
+            // Own the handle before spawning so a failed spawn closes it too.
+            let pipe = unsafe { File::from_raw_handle(h) };
+            if let Err(e) = std::thread::Builder::new().name("pipe-client".into()).spawn(move || {
+                handle_client(pipe, &core)
+            }) {
+                eprintln!("[aegide] pipe client thread failed: {e}");
+            }
         }
     })?;
     Ok(())
@@ -100,7 +108,7 @@ fn create_instance(sd: usize, first: bool) -> io::Result<HANDLE> {
             wide(&aegide_ipc::pipe_name()).as_ptr(),
             open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES,
+            MAX_PIPE_INSTANCES,
             4096,
             4096,
             0,
@@ -110,24 +118,63 @@ fn create_instance(sd: usize, first: bool) -> io::Result<HANDLE> {
     if h == INVALID_HANDLE_VALUE { Err(io::Error::last_os_error()) } else { Ok(h) }
 }
 
+/// Accept only complete newline-delimited frames within the request limit.
+fn complete_request(line: &str) -> bool {
+    line.ends_with('\n') && line.len() as u64 <= MAX_REQUEST
+}
+
+/// Bound both transport phases, including peers that never send or consume data.
 fn handle_client(pipe: File, core: &Arc<Core>) {
-    let mut reader = BufReader::new(&pipe);
-    loop {
-        let mut line = String::new();
-        match (&mut reader).take(MAX_REQUEST).read_line(&mut line) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
+    // Keep the listener blocking, but switch each connected instance to nonblocking I/O.
+    let mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+    if unsafe { SetNamedPipeHandleState(pipe.as_raw_handle(), &mode, std::ptr::null(), std::ptr::null()) } == 0 {
+        return;
+    }
+    let mut stream = &pipe;
+    let mut frame = Vec::new();
+    let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    while Instant::now() < deadline {
+        let remaining = MAX_REQUEST as usize - frame.len();
+        if remaining == 0 {
+            break;
         }
-        let too_long = line.len() as u64 >= MAX_REQUEST && !line.ends_with('\n');
-        let resp = if too_long {
-            error_response(0, ErrorCode::BadRequest, "requête trop longue".into())
-        } else {
-            dispatch(&line, &pipe, core)
-        };
-        let mut out = serde_json::to_string(&resp).expect("response serializes");
-        out.push('\n');
-        if (&pipe).write_all(out.as_bytes()).is_err() || too_long {
-            return;
+        let count = remaining.min(buf.len());
+        match stream.read(&mut buf[..count]) {
+            Ok(0) => return,
+            Ok(n) => {
+                let chunk = &buf[..n];
+                if let Some(end) = chunk.iter().position(|&b| b == b'\n') {
+                    frame.extend_from_slice(&chunk[..=end]);
+                    break;
+                }
+                frame.extend_from_slice(chunk);
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            Err(_) => return,
+        }
+    }
+    if Instant::now() >= deadline {
+        return;
+    }
+    let resp = match std::str::from_utf8(&frame) {
+        Ok(line) if complete_request(line) => dispatch(line, &pipe, core),
+        _ => error_response(0, ErrorCode::BadRequest, "requête incomplète ou trop longue".into()),
+    };
+    let mut out = serde_json::to_string(&resp).expect("response serializes");
+    out.push('\n');
+    let mut pending = out.as_bytes();
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    while !pending.is_empty() && Instant::now() < deadline {
+        match stream.write(pending) {
+            Ok(0) => std::thread::sleep(POLL_INTERVAL),
+            Ok(n) => pending = &pending[n..],
+            Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            Err(_) => return,
         }
     }
 }
@@ -137,8 +184,11 @@ fn dispatch(line: &str, pipe: &File, core: &Arc<Core>) -> Response {
         Ok(r) => r,
         Err(e) => return error_response(0, ErrorCode::BadRequest, format!("requête invalide : {e}")),
     };
+    if matches!(req.call, Call::ReportFullscreen { .. }) && !client_is_ui(pipe.as_raw_handle()) {
+        return error_response(req.id, ErrorCode::BadRequest, "appelant non autorisé".into());
+    }
     if req.call.requires_admin() && !client_is_admin(pipe.as_raw_handle()) {
-        let msg = "Cette action (baisser la protection, gérer la quarantaine ou un processus gelé) \
+        let msg = "Cette action (baisser la protection, Mode Jeu, gérer la quarantaine, un processus gelé ou un blocage réseau) \
                    nécessite les droits administrateur.";
         return error_response(req.id, ErrorCode::AdminRequired, msg.into());
     }
@@ -164,6 +214,8 @@ fn handle(call: Call, core: &Arc<Core>) -> Result<Value, RpcError> {
                 Target::Disabled => "désactivée".to_string(),
             };
             engine.log("state_changed", &format!("Protection {label}"), None);
+            // Network blocks follow the protection state right away (all removed unless Active).
+            core.wfp.sync(core);
             json(full_status(core))
         }
         Call::SetGameMode { mode } => {
@@ -182,8 +234,7 @@ fn handle(call: Call, core: &Arc<Core>) -> Result<Value, RpcError> {
             if !key.is_empty() && !feed::valid_key(key) {
                 return Err(RpcError { code: ErrorCode::InvalidParams, message: "clé abuse.ch invalide".into() });
             }
-            engine.set_setting(feed::KEY_SETTING, (!key.is_empty()).then_some(key)).map_err(engine_error)?;
-            core.feed.set_error(None);
+            feed::set_key(core, (!key.is_empty()).then_some(key)).map_err(engine_error)?;
             engine.log("feed_key_changed", if key.is_empty() { "Clé abuse.ch retirée" } else { "Clé abuse.ch enregistrée" }, None);
             if !key.is_empty() {
                 let _ = feed::trigger(core); // first download right away when possible
@@ -213,12 +264,50 @@ fn handle(call: Call, core: &Arc<Core>) -> Result<Value, RpcError> {
         Call::KillQuarantine { pid } => {
             json(crate::freeze::kill_and_quarantine(core, pid, "Comportement.Critique").map_err(failed)?)
         }
+        Call::ListConnections => json(core.net.list()),
+        Call::ListNetRules => json(net_rules(core).map_err(engine_error)?),
+        Call::NetBlock { target } => net_block(core, &target),
+        Call::NetUnblock { id } => {
+            let rule = engine.remove_net_rule(id).map_err(engine_error)?;
+            core.wfp.sync(core);
+            engine.log("net_unblocked", &format!("Blocage réseau retiré : {}", rule.target), None);
+            json(rule)
+        }
         Call::ListBehaviorAlerts { limit } => json(engine.behavior_alerts(limit).map_err(engine_error)?),
         Call::ListAllowlist => json(engine.list_allowlist().map_err(engine_error)?),
         Call::RemoveAllowlist { sha256 } => json(engine.remove_allowlist(&sha256).map_err(engine_error)?),
         Call::GetLogs { limit, after_id } => json(engine.logs(limit, after_id).map_err(engine_error)?),
         Call::ExportLogs { format } => json(engine.export_logs(format).map_err(engine_error)?),
     }
+}
+
+fn net_rules(core: &Core) -> Result<Vec<NetRule>, EngineError> {
+    let mut rules = core.engine.net_rules()?;
+    for r in &mut rules {
+        r.active = core.wfp.is_active(r.id);
+    }
+    Ok(rules)
+}
+
+/// Saves a block rule and applies it now (when protection is Active). A rule WFP refuses
+/// is not kept: the user sees why.
+fn net_block(core: &Arc<Core>, target: &str) -> Result<Value, RpcError> {
+    let invalid = |message: String| RpcError { code: ErrorCode::InvalidParams, message };
+    let (kind, target) = crate::wfp::parse_target(target, &core.env).map_err(|e| invalid(e.into()))?;
+    if kind == NetRuleKind::App && !std::path::Path::new(&target).is_file() {
+        return Err(invalid(format!("exécutable introuvable : {target}")));
+    }
+    let mut rule = core.engine.add_net_rule(kind, &target).map_err(engine_error)?;
+    core.wfp.sync(core);
+    rule.active = core.wfp.is_active(rule.id);
+    if core.ctrl.status().state == State::Active && !rule.active {
+        let why = core.wfp.error(rule.id).unwrap_or_else(|| "filtre WFP non appliqué".into());
+        let _ = core.engine.remove_net_rule(rule.id);
+        core.wfp.sync(core);
+        return Err(failed(why));
+    }
+    core.engine.log("net_blocked", &format!("Trafic sortant bloqué : {}", rule.target), (kind == NetRuleKind::App).then_some(rule.target.as_str()));
+    json(rule)
 }
 
 fn failed(message: String) -> RpcError {
@@ -241,6 +330,23 @@ fn engine_error(e: EngineError) -> RpcError {
 
 fn error_response(id: u64, code: ErrorCode, message: String) -> Response {
     Response { id, outcome: Outcome::Error(RpcError { code, message }) }
+}
+
+/// True if the client is Aegide's own UI: `aegide-ui.exe` in the service's folder (the
+/// install dir, admin-writable only, or the dev build's `target` dir).
+fn client_is_ui(pipe: HANDLE) -> bool {
+    let mut pid = 0;
+    if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) } == 0 {
+        return false;
+    }
+    let Some(path) = crate::realtime::process::Process::open(pid).and_then(|p| p.image_path()) else { return false };
+    let Ok(me) = std::env::current_exe() else { return false };
+    is_ui_path(&path, &me)
+}
+
+fn is_ui_path(path: &Path, service_exe: &Path) -> bool {
+    let dir = |p: &Path| p.parent().map(|d| d.to_string_lossy().to_lowercase());
+    path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("aegide-ui.exe")) && dir(path).is_some() && dir(path) == dir(service_exe)
 }
 
 /// True if the client of this pipe runs with an elevated administrator token.
@@ -271,5 +377,31 @@ fn client_is_admin(pipe: HANDLE) -> bool {
             && CheckTokenMembership(token, sid.as_mut_ptr().cast(), &mut member) != 0;
         CloseHandle(token);
         ok && member != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{complete_request, is_ui_path, MAX_REQUEST};
+    use std::path::Path;
+
+    #[test]
+    fn request_requires_complete_bounded_frame() {
+        assert!(complete_request("{}\n"));
+        assert!(!complete_request("{}"));
+        assert!(!complete_request(""));
+        let mut frame = "x".repeat(MAX_REQUEST as usize - 1);
+        frame.push('\n');
+        assert!(complete_request(&frame));
+        frame.insert(0, 'x');
+        assert!(!complete_request(&frame));
+    }
+
+    #[test]
+    fn only_the_ui_next_to_the_service_may_report_fullscreen() {
+        let svc = Path::new(r"C:\Program Files\Aegide\aegide-service.exe");
+        assert!(is_ui_path(Path::new(r"C:\Program Files\Aegide\Aegide-UI.exe"), svc));
+        assert!(!is_ui_path(Path::new(r"C:\Users\x\Downloads\aegide-ui.exe"), svc));
+        assert!(!is_ui_path(Path::new(r"C:\Program Files\Aegide\evil.exe"), svc));
     }
 }

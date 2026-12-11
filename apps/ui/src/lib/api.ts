@@ -4,6 +4,14 @@ import { locale, t } from './i18n.svelte'
 // Mirrors crates/aegide-ipc (serde snake_case).
 export type ProtState = 'active' | 'paused' | 'disabled'
 export type GameModeSetting = 'auto' | 'on' | 'off'
+type FeedError = 'auth' | 'dns' | 'timeout' | 'tls' | 'http' | 'too_large' | 'network' | 'format' | 'storage' | 'worker'
+type FeedSourceStatus = {
+  name: string
+  enabled: boolean
+  updating: boolean
+  updated_at: number | null
+  error: FeedError | null
+}
 export type Status = {
   state: ProtState
   pause_remaining_secs: number | null
@@ -14,10 +22,14 @@ export type Status = {
   signatures_updating: boolean
   feed_configured: boolean
   feed_error: string | null
+  feed_sources?: FeedSourceStatus[]
+  net_feed_updated_at?: number | null
   game_mode: { active: boolean; setting: GameModeSetting; reason: string | null }
   yara_rules: number
   ransomware_shield: boolean
   canaries: number
+  net_rules: number
+  net_indicators: number
 }
 export type Target = { state: 'active' } | { state: 'paused'; minutes: number } | { state: 'disabled' }
 export type ScanKind = { kind: 'quick' } | { kind: 'full' } | { kind: 'custom'; path: string }
@@ -66,6 +78,19 @@ export type BehaviorAlert = {
   reasons: BehaviorReason[]
 }
 export type FrozenProcess = { pid: number; started: number; frozen_at: number; alert: BehaviorAlert }
+export type NetVerdict = 'safe' | 'suspect' | 'malicious'
+export type NetConnection = {
+  pid: number
+  process: string
+  path: string | null
+  remote_ip: string
+  remote_port: number
+  domain: string | null
+  connecting: boolean
+  verdict: NetVerdict
+  reason: string | null
+}
+export type NetRule = { id: number; kind: 'app' | 'ip'; target: string; added_at: number; active: boolean }
 export type LogEntry = { id: number; ts: number; kind: string; message: string; path: string | null }
 export type UiError = { code: string; message: string }
 

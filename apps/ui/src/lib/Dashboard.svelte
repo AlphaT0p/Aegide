@@ -36,6 +36,7 @@
     updating = true
     try {
       await rpc('update_signatures')
+      await refresh()
     } catch (e) {
       notice = errorText(e)
     } finally {
@@ -140,6 +141,12 @@
     </p>
   {/if}
 
+  {#if service.status && !service.status.feed_configured}
+    <p class="rounded-xl border border-pause/50 bg-pause/10 px-4 py-3 text-xs leading-relaxed text-pause" role="note">
+      {t('key_banner', { cmd: 'aegide-service --set-feed-key <KEY>' })}
+    </p>
+  {/if}
+
   <section class="grid grid-cols-2 gap-3" aria-label={t('state_label')}>
     {#each actions as a (a.label)}
       <button
@@ -188,25 +195,60 @@
           <p class="text-muted">{t('signatures')}</p>
           <button
             type="button"
-            disabled={!st.feed_configured || st.signatures_updating || updating}
+            disabled={st.signatures_updating || updating}
             onclick={updateSignatures}
             class="rounded-md border border-edge px-2 py-0.5 transition enabled:hover:border-active enabled:hover:text-active focus-visible:outline-2 focus-visible:outline-active disabled:opacity-40"
           >
-            {st.signatures_updating || updating ? t('updating') : t('update_now')}
+            {st.signatures_updating || updating ? t('updating') : st.feed_sources?.some((source) => source.error) ? t('feed_retry') : t('update_now')}
           </button>
         </div>
         <p class="mt-1 font-mono text-sm tabular-nums">{formatNumber(st.signatures)}</p>
         <p class="text-[11px] text-active">{t('yara_rules', { n: formatNumber(st.yara_rules) })}</p>
-        <p class="text-[11px] text-muted">
-          {#if !st.feed_configured}
-            {t('feed_missing_key')}
-          {:else if st.signatures_updated_at}
-            {t('feed_updated', { d: formatDate(st.signatures_updated_at) })}
-          {:else}
-            {t('feed_never')}
+        {#if st.feed_sources?.length}
+          {@const failed = st.feed_sources.some((source) => source.enabled && source.error)}
+          {@const partial = failed && st.feed_sources.some((source) => source.enabled && !source.error && source.updated_at !== null)}
+          {#if failed}
+            <p class={partial ? 'mt-2 text-orange-400' : 'mt-2 text-off'} role="status">
+              {partial ? t('feed_partial') : t('feed_failed')}
+            </p>
           {/if}
-        </p>
-        {#if st.feed_error}<p class="text-[11px] text-off">{st.feed_error}</p>{/if}
+          <dl class="mt-2 space-y-1 text-[11px]">
+            {#each st.feed_sources as source (source.name)}
+              <div class="flex flex-wrap justify-between gap-x-2">
+                <dt>{source.name}</dt>
+                <dd class="text-muted">
+                  {#if !source.enabled}
+                    {t('feed_key_required')}
+                  {:else if source.updating}
+                    {t('updating')}
+                  {:else if source.error}
+                    <span class={partial ? 'text-orange-400' : 'text-off'}>{t(`feed_error_${source.error}`)}</span>
+                    {#if source.updated_at !== null}
+                      <span class="block">{t('feed_last_success', { d: formatDate(source.updated_at) })}</span>
+                    {/if}
+                  {:else if source.updated_at !== null}
+                    {t('feed_updated', { d: formatDate(source.updated_at) })}
+                  {:else}
+                    {t('feed_never')}
+                  {/if}
+                </dd>
+              </div>
+            {/each}
+          </dl>
+        {:else}
+          <p class="text-[11px] text-muted">
+            {#if !st.feed_configured && st.net_feed_updated_at}
+              {t('feed_public_only', { d: formatDate(st.net_feed_updated_at) })}
+            {:else if !st.feed_configured}
+              {t('feed_missing_key')}
+            {:else if st.signatures_updated_at}
+              {t('feed_updated', { d: formatDate(st.signatures_updated_at) })}
+            {:else}
+              {t('feed_never')}
+            {/if}
+          </p>
+          {#if st.feed_error}<p class="text-[11px] text-off">{st.feed_error}</p>{/if}
+        {/if}
       </div>
       <div class="col-span-2 flex items-center justify-between rounded-xl border border-edge bg-surface p-3">
         <p class="text-muted">{t('shield')}</p>
@@ -215,6 +257,12 @@
         {:else}
           <p class="text-off">{t('shield_off')}</p>
         {/if}
+      </div>
+      <div class="col-span-2 flex items-center justify-between rounded-xl border border-edge bg-surface p-3">
+        <p class="text-muted">{t('net_card')}</p>
+        <p class="font-mono text-xs tabular-nums {st.net_rules ? 'text-off' : 'text-muted'}">
+          {t('net_card_value', { r: formatNumber(st.net_rules), i: formatNumber(st.net_indicators) })}
+        </p>
       </div>
     </section>
   {/if}

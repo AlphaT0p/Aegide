@@ -2,6 +2,7 @@
 //! allowlist, event log and behavior alerts.
 
 /// Anti-ransomware primitives: canary files, entropy, burst detection.
+pub mod netintel;
 pub mod ransomware;
 /// File enumeration (scan roots, directory walker) and streaming SHA-256.
 pub mod scan;
@@ -14,7 +15,10 @@ pub mod win;
 /// YARA-X rule sets: built-in and custom rules, compiled and hot-reloaded.
 pub mod yara;
 
-use aegide_ipc::{AllowlistItem, BehaviorAlert, ExportFormat, LogEntry, QuarantineItem, ScanKind, ScanOutcome, ScanStatus, Threat};
+use aegide_ipc::{
+    AllowlistItem, BehaviorAlert, ExportFormat, LogEntry, NetRule, NetRuleKind, QuarantineItem, ScanKind, ScanOutcome,
+    ScanStatus, Threat,
+};
 use rayon::iter::{ParallelBridge, ParallelIterator};
 use scan::{Entry, Walker};
 use sigdb::{Hash, SigDb};
@@ -109,6 +113,8 @@ pub struct Engine {
     pending_hashes: Mutex<Vec<CacheRow>>,
     /// Swapped whole on reload, like the signatures.
     yara: RwLock<Arc<yara::RuleSet>>,
+    /// Network reputation, swapped whole after each feed update.
+    net: RwLock<Arc<netintel::Indicators>>,
 }
 
 const SIG_FILE_KEY: &str = "sig_file";
@@ -129,6 +135,7 @@ impl Engine {
         fs::create_dir_all(data_dir.join("rules"))?;
         let (rules, rule_errors) = yara::RuleSet::compile(&data_dir.join("rules"));
         let store = Store::open(&data_dir.join("aegide.db"))?;
+        let net = netintel::Indicators::new(store.iocs()?);
         let sig_name = store.meta(SIG_FILE_KEY).unwrap_or_else(|| "signatures.bin".into());
         let sig_path = data_dir.join(&sig_name);
         if !sig_path.exists() {
@@ -152,6 +159,7 @@ impl Engine {
             suspended: AtomicBool::new(false),
             pending_hashes: Mutex::new(Vec::new()),
             yara: RwLock::new(Arc::new(rules)),
+            net: RwLock::new(Arc::new(net)),
         });
         for e in rule_errors {
             engine.log("yara_rule_error", &format!("Règle YARA ignorée : {e}"), None);
@@ -222,6 +230,33 @@ impl Engine {
         drop(current);
         let _ = fs::remove_file(old); // still mapped by a running scan: removed at next start
         Ok(added)
+    }
+
+    /// Current network reputation set (cheap to clone, swapped on update).
+    pub fn net_indicators(&self) -> Arc<netintel::Indicators> {
+        self.net.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Stores feed indicators and hot-reloads the reputation set. Returns how many are new.
+    pub fn merge_net_iocs(&self, iocs: &[(String, String)]) -> Result<usize> {
+        let added = self.store.merge_iocs(iocs)?;
+        let fresh = netintel::Indicators::new(self.store.iocs()?);
+        *self.net.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(fresh);
+        Ok(added)
+    }
+
+    /// Network block rules saved by the user, most recent first.
+    pub fn net_rules(&self) -> Result<Vec<NetRule>> {
+        Ok(self.store.net_rules()?)
+    }
+
+    /// Saves a network block rule (the caller validated the target).
+    pub fn add_net_rule(&self, kind: NetRuleKind, target: &str) -> Result<NetRule> {
+        Ok(self.store.add_net_rule(kind, target)?)
+    }
+
+    pub fn remove_net_rule(&self, id: i64) -> Result<NetRule> {
+        self.store.remove_net_rule(id)?.ok_or_else(|| EngineError::NotFound(format!("règle réseau {id}")))
     }
 
     /// Reads a persisted setting (SQLite `meta` table).
@@ -415,9 +450,9 @@ impl Engine {
         }
         let rules = self.yara();
         let wants_yara = e.size <= yara::MAX_SIZE;
-        // shortcut: cache key is (path, size, mtime); a timestomped edit keeping both
-        // reuses the old hash. Add the NTFS ChangeTime to the key later.
-        let cached = self.store.cached_hash(path, e.size as i64, e.mtime);
+        // Without a change time (attributes unreadable) the cache is neither read nor written.
+        let ctime = scan::change_time(&e.path);
+        let cached = ctime.and_then(|c| self.store.cached_hash(path, e.size as i64, e.mtime, c));
         let from_cache = cached.is_some();
         let old_gen = cached.map_or(0, |c| c.1);
         // Small files are read once, for both the hash and the rules.
@@ -450,8 +485,8 @@ impl Engine {
                 new_gen = rules.generation;
             }
         }
-        if !from_cache || new_gen != old_gen {
-            self.queue_hash((path.to_string(), e.size as i64, e.mtime, hash, new_gen));
+        if let Some(c) = ctime.filter(|_| !from_cache || new_gen != old_gen) {
+            self.queue_hash((path.to_string(), e.size as i64, e.mtime, c, hash, new_gen));
         }
         if let Some(name) = found {
             let hex = sigdb::to_hex(&hash);
@@ -488,6 +523,13 @@ impl Engine {
         self.log("threat_detected", &format!("Menace détectée ({origin}) : {name}"), Some(&shown));
         if is_windows_file(path) {
             let error = "fichier système Windows : non isolé par sécurité".to_string();
+            self.log("quarantine_failed", &format!("{name} : {error}"), Some(&shown));
+            return Threat { path: shown, name: name.into(), sha256: sha256.into(), quarantine_id: None, error: Some(error) };
+        }
+        // Unattended detections never remove an installed program: a false positive would
+        // break it silently. The alert stays; the user decides.
+        if origin != "scan" && is_installed_program(path) {
+            let error = "programme installé (Program Files) : non isolé automatiquement, à vérifier".to_string();
             self.log("quarantine_failed", &format!("{name} : {error}"), Some(&shown));
             return Threat { path: shown, name: name.into(), sha256: sha256.into(), quarantine_id: None, error: Some(error) };
         }
@@ -662,6 +704,17 @@ pub fn is_windows_file(path: &Path) -> bool {
     p.starts_with(&format!("{root}\\")) && !p.starts_with(&format!("{root}\\temp\\"))
 }
 
+/// An executable or library under a Program Files folder (admin-writable only).
+pub fn is_installed_program(path: &Path) -> bool {
+    let p = path.to_string_lossy().to_lowercase();
+    let binary = p.ends_with(".exe") || p.ends_with(".dll");
+    binary
+        && ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+            .iter()
+            .filter_map(|v| std::env::var(v).ok())
+            .any(|pf| p.starts_with(&format!("{}\\", pf.trim_end_matches('\\').to_lowercase())))
+}
+
 /// Quotes a CSV cell and defuses spreadsheet formulas: file names are attacker-controlled.
 fn csv_cell(s: &str) -> String {
     let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{s}") } else { s.to_string() };
@@ -779,6 +832,21 @@ mod tests {
     }
 
     #[test]
+    fn installed_programs_are_never_auto_quarantined() {
+        let root = temp_dir("pf");
+        let engine = Engine::open(&root.join("data"), false).unwrap();
+        let pf = std::env::var("ProgramFiles").unwrap();
+        let app = Path::new(&pf).join(r"Vendor\app.exe");
+        assert!(is_installed_program(&app));
+        let t = engine.neutralize(&app, "Test", "00", "temps réel");
+        assert!(t.quarantine_id.is_none() && t.error.as_deref().is_some_and(|e| e.contains("Program Files")));
+        assert!(!is_installed_program(&Path::new(&pf).join("readme.txt")));
+        assert!(!is_installed_program(Path::new(r"C:\Users\bob\Downloads\app.exe")));
+        drop(engine);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn hot_signature_update_uses_hash_cache() {
         let root = temp_dir("hot");
         let data = root.join("data");
@@ -796,6 +864,13 @@ mod tests {
         // Detected from the cached hash, without re-reading the file.
         let v = engine.check_path(&file);
         assert!(matches!(&v, Verdict::Malicious { name, .. } if name == "Feed.Test"), "{v:?}");
+
+        // Same size, mtime put back (timestomping): the change time still invalidates the cache.
+        let mtime = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, b"brand new malware sampl3").unwrap();
+        fs::File::options().write(true).open(&file).unwrap().set_modified(mtime).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), mtime);
+        assert_eq!(engine.check_path(&file), Verdict::Clean);
 
         // The merged database survives a restart; the old file was removed.
         drop(engine);
@@ -849,6 +924,36 @@ mod tests {
         assert_eq!(engine.behavior_alerts(10).unwrap(), vec![stored]);
         drop(engine);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn network_rules_and_indicators_persist() {
+        let root = temp_dir("netpersist");
+        let data = root.join("data");
+        {
+            let engine = Engine::open(&data, false).unwrap();
+            let ip = engine.add_net_rule(NetRuleKind::Ip, "203.0.113.5").unwrap();
+            let app = engine.add_net_rule(NetRuleKind::App, r"c:\users\bob\downloads\tool.exe").unwrap();
+            // Same target twice: one rule.
+            assert_eq!(engine.add_net_rule(NetRuleKind::Ip, "203.0.113.5").unwrap().id, ip.id);
+            assert_ne!(ip.id, app.id);
+            let added = engine.merge_net_iocs(&[("198.51.100.9".into(), "URLhaus".into())]).unwrap();
+            assert_eq!(added, 1);
+            assert_eq!(engine.merge_net_iocs(&[("198.51.100.9".into(), "URLhaus".into())]).unwrap(), 0);
+            // Hot reload: visible without reopening.
+            assert_eq!(engine.net_indicators().lookup("198.51.100.9".parse().unwrap(), None), Some("URLhaus"));
+        }
+        let engine = Engine::open(&data, false).unwrap();
+        let rules = engine.net_rules().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].kind, NetRuleKind::App, "most recent first");
+        assert_eq!(rules[1].target, "203.0.113.5");
+        assert_eq!(engine.net_indicators().lookup("198.51.100.9".parse().unwrap(), None), Some("URLhaus"));
+        assert_eq!(engine.net_indicators().len(), 3, "feed indicator + the two test indicators");
+        let removed = engine.remove_net_rule(rules[1].id).unwrap();
+        assert_eq!(removed.target, "203.0.113.5");
+        assert!(matches!(engine.remove_net_rule(rules[1].id), Err(EngineError::NotFound(_))));
+        assert_eq!(engine.net_rules().unwrap().len(), 1);
     }
 
     #[test]

@@ -14,4 +14,7 @@
 !macro NSIS_HOOK_PREUNINSTALL
   ; Quarantine and logs in %ProgramData%\Aegide are kept on purpose.
   nsExec::ExecToLog '"$INSTDIR\aegide-service.exe" --uninstall'
+  ; Logon entry written by the UI (tauri-plugin-autostart) for the uninstalling user.
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Aegide"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "Aegide"
 !macroend
