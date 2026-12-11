@@ -525,6 +525,7 @@ fn install() -> Res {
     if service.query_status()?.current_state != ServiceState::Running {
         service.start::<&str>(&[])?;
     }
+    wait_running(&service)?;
     println!("Service « {SERVICE_NAME} » installé et démarré.");
     Ok(())
 }
@@ -566,14 +567,24 @@ fn restart() -> Res {
     };
     wait_stopped(&service)?;
     service.start::<&str>(&[])?;
-    for _ in 0..100 {
-        if service.query_status()?.current_state == ServiceState::Running {
-            println!("Service « {SERVICE_NAME} » redémarré.");
-            return Ok(());
+    wait_running(&service)?;
+    println!("Service « {SERVICE_NAME} » redémarré.");
+    Ok(())
+}
+
+fn wait_running(service: &Service) -> Res {
+    for _ in 0..300 {
+        let status = service.query_status()?;
+        match status.current_state {
+            ServiceState::Running => return Ok(()),
+            ServiceState::Stopped => {
+                return Err(format!("Le service s'est arrêté au démarrage ({:?}).", status.exit_code).into());
+            }
+            _ => {}
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Err("le service n'a pas redémarré dans les 10 s".into())
+    Err("le service n'a pas démarré dans les 30 s".into())
 }
 
 fn uninstall() -> Res {

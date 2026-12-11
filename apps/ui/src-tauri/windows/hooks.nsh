@@ -8,7 +8,14 @@
 
 !macro NSIS_HOOK_POSTINSTALL
   ; Creates the service, or points the existing one at the new binary, then starts it.
+  Push $0
   nsExec::ExecToLog '"$INSTDIR\aegide-service.exe" --install'
+  Pop $0
+  StrCmp $0 "0" +4
+    SetErrorLevel 1
+    MessageBox MB_OK|MB_ICONSTOP "Aegide could not install or start its protection service (code $0)." /SD IDOK
+    Abort
+  Pop $0
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
