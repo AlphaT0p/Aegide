@@ -59,10 +59,10 @@ priority, never interrupts a game, and can always be fully turned off by an admi
   4 hours, memory-mapped and hot-swapped without restarting.
 - **Fast rescans**: a SQLite hash cache skips unchanged files (same path, size, last write
   time and NTFS change time, so a timestomped edit is rescanned).
-- **Fully disableable**: pause, disable, or set the registry kill switch
+- **Fully disableable**: pause or disable protection (state persists across service restarts), or set the registry kill switch
   `HKLM\SOFTWARE\Aegide\EmergencyDisable` (DWORD 1). Lowering protection needs admin rights.
 - **Bilingual interface**: English and French, following the Windows language by default.
-- **Tiny footprint**: a **~9 MB** installer (9.08 MiB for 0.5.1), signed auto-updates.
+- **Tiny footprint**: a **~9 MB** installer, signed auto-updates.
 
 ## Screenshots
 

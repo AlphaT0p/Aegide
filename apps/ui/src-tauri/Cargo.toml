@@ -1,6 +1,6 @@
 [package]
 name = "aegide-ui"
-version = "0.5.1"
+version = "0.6.0"
 description = "Aegide user interface (tray + dashboard)"
 authors = ["AlphaT0p"]
 license = ""
@@ -20,7 +20,7 @@ tauri-build = { version = "2.8.0", features = [] }
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 tauri = { version = "2.13.0", features = ["tray-icon"] }
-aegide-ipc = { version = "0.5.1", path = "../../../crates/aegide-ipc" }
+aegide-ipc = { version = "0.6.0", path = "../../../crates/aegide-ipc" }
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_Registry", "Win32_Graphics_Gdi", "Win32_Globalization"] }
 tauri-plugin-dialog = "2.8.4"
 tauri-plugin-updater = "2.14.1"

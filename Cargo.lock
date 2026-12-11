@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "aegide-engine"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "aegide-ipc",
  "aes-gcm",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "aegide-ipc"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "aegide-service"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "aegide-engine",
  "aegide-ipc",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "aegide-ui"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "aegide-ipc",
  "serde",
