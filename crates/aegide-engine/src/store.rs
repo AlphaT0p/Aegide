@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
+PRAGMA synchronous = FULL;
 DROP TABLE IF EXISTS verdict_cache;
 CREATE TABLE IF NOT EXISTS hash_cache (
     path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, sha256 BLOB NOT NULL
@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS quarantine (
     id TEXT PRIMARY KEY, original_path TEXT NOT NULL, sha256 TEXT NOT NULL,
     threat TEXT NOT NULL, size INTEGER NOT NULL, quarantined_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS quarantine_cleanup (id TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS allowlist (sha256 TEXT PRIMARY KEY, added_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS behavior_alerts (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, alert TEXT NOT NULL
@@ -167,11 +168,15 @@ impl Store {
 
     /// Indexes a file stored in the vault.
     pub fn add_quarantine(&self, item: &QuarantineItem) -> rusqlite::Result<()> {
-        self.db().execute(
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute(
             "INSERT INTO quarantine (id, original_path, sha256, threat, size, quarantined_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![item.id, item.original_path, item.sha256, item.threat, item.size as i64, item.quarantined_at],
         )?;
-        Ok(())
+        tx.execute("DELETE FROM quarantine_cleanup WHERE id = ?1", [&item.id])?;
+        tx.execute("DELETE FROM hash_cache WHERE path = ?1", [&item.original_path])?;
+        tx.commit()
     }
 
     pub fn quarantine_items(&self) -> rusqlite::Result<Vec<QuarantineItem>> {
@@ -193,17 +198,55 @@ impl Store {
             .optional()
     }
 
-    pub fn remove_quarantine(&self, id: &str) -> rusqlite::Result<()> {
-        self.db().execute("DELETE FROM quarantine WHERE id = ?1", [id])?;
-        Ok(())
+    /// Commits the logical removal before the blob is removed. A restore also
+    /// commits trust and cache invalidation as part of the same transaction.
+    pub fn finish_quarantine(&self, item: &QuarantineItem, restored: bool) -> rusqlite::Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        if restored {
+            tx.execute(
+                "INSERT OR REPLACE INTO allowlist (sha256, added_at, path, threat) VALUES (?1, ?2, ?3, ?4)",
+                params![item.sha256, now(), item.original_path, item.threat],
+            )?;
+            tx.execute("DELETE FROM hash_cache WHERE path = ?1", [&item.original_path])?;
+        }
+        tx.execute("INSERT INTO quarantine_cleanup (id) VALUES (?1)", [&item.id])?;
+        tx.execute("DELETE FROM quarantine WHERE id = ?1", [&item.id])?;
+        tx.commit()
     }
 
-    /// Trusts a hash (restored file): it is never reported again.
-    pub fn allow(&self, sha256: &str, path: &str, threat: &str) -> rusqlite::Result<()> {
-        self.db().execute(
-            "INSERT OR REPLACE INTO allowlist (sha256, added_at, path, threat) VALUES (?1, ?2, ?3, ?4)",
-            params![sha256, now(), path, threat],
+    /// Register a new blob before it can be written. Replay only removes files
+    /// explicitly recorded here, leaving any legacy orphans for investigation.
+    pub fn schedule_quarantine_cleanup(&self, id: &str) -> rusqlite::Result<()> {
+        let inserted = self.db().execute(
+            "INSERT INTO quarantine_cleanup (id)
+             SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM quarantine WHERE id = ?1)",
+            [id],
         )?;
+        if inserted == 1 { Ok(()) } else { Err(rusqlite::Error::QueryReturnedNoRows) }
+    }
+
+    pub fn pending_quarantine_cleanup(&self) -> rusqlite::Result<Vec<String>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT id FROM quarantine_cleanup AS pending
+             WHERE NOT EXISTS (SELECT 1 FROM quarantine WHERE id = pending.id)",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    pub fn can_cleanup_quarantine(&self, id: &str) -> rusqlite::Result<bool> {
+        self.db().query_row(
+            "SELECT EXISTS (SELECT 1 FROM quarantine_cleanup WHERE id = ?1)
+                AND NOT EXISTS (SELECT 1 FROM quarantine WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )
+    }
+
+    pub fn clear_quarantine_cleanup(&self, id: &str) -> rusqlite::Result<()> {
+        self.db().execute("DELETE FROM quarantine_cleanup WHERE id = ?1", [id])?;
         Ok(())
     }
 

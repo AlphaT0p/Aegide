@@ -3,6 +3,7 @@
 
 /// Anti-ransomware primitives: canary files, entropy, burst detection.
 pub mod netintel;
+mod quarantine_fs;
 pub mod ransomware;
 /// File enumeration (scan roots, directory walker) and streaming SHA-256.
 pub mod scan;
@@ -20,11 +21,13 @@ use aegide_ipc::{
     ScanStatus, Threat,
 };
 use rayon::iter::{ParallelBridge, ParallelIterator};
+use quarantine_fs::Directory;
 use scan::{Entry, Walker};
 use sigdb::{Hash, SigDb};
 use std::fmt;
+use std::ffi::OsStr;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
@@ -130,9 +133,7 @@ impl Engine {
         } else {
             fs::create_dir_all(data_dir)?;
         }
-        let qdir = data_dir.join("quarantine");
-        vault::reject_reparse_points(&qdir)?;
-        fs::create_dir_all(&qdir)?;
+        let vault = Vault::open(data_dir)?;
         // Custom YARA rules: inside the data directory, so only administrators can add some.
         fs::create_dir_all(data_dir.join("rules"))?;
         let (rules, rule_errors) = yara::RuleSet::compile(&data_dir.join("rules"));
@@ -156,7 +157,7 @@ impl Engine {
             sig_update: Mutex::new(()),
             quarantine_update: Mutex::new(()),
             store,
-            vault: Vault::open(qdir, &data_dir.join("quarantine.key"))?,
+            vault,
             run: Mutex::new(ScanRun::default()),
             cancel: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
@@ -164,6 +165,9 @@ impl Engine {
             yara: RwLock::new(Arc::new(rules)),
             net: RwLock::new(Arc::new(net)),
         });
+        for id in engine.store.pending_quarantine_cleanup()? {
+            engine.cleanup_quarantine(&id);
+        }
         for e in rule_errors {
             engine.log("yara_rule_error", &format!("Règle YARA ignorée : {e}"), None);
         }
@@ -536,7 +540,7 @@ impl Engine {
             self.log("quarantine_failed", &format!("{name} : {error}"), Some(&shown));
             return Threat { path: shown, name: name.into(), sha256: sha256.into(), quarantine_id: None, error: Some(error) };
         }
-        let (quarantine_id, error) = match self.quarantine_file(path, name) {
+        let (quarantine_id, error) = match self.quarantine_file_checked(path, name, Some(sha256)) {
             Ok(item) => (Some(item.id), None),
             Err(e) => (None, Some(e.to_string())),
         };
@@ -565,48 +569,69 @@ impl Engine {
     /// Encrypts the file into the vault, then deletes the original. If the original
     /// cannot be deleted (locked, running), the vault copy is dropped and an error returned.
     pub fn quarantine_file(&self, path: &Path, threat: &str) -> Result<QuarantineItem> {
+        self.quarantine_file_checked(path, threat, None)
+    }
+
+    fn quarantine_file_checked(&self, path: &Path, threat: &str, expected_hash: Option<&str>) -> Result<QuarantineItem> {
         let _update = lock(&self.quarantine_update);
-        let shown = path.to_string_lossy().into_owned();
+        let path = std::path::absolute(path)?;
+        let shown = path.to_str().ok_or_else(|| EngineError::Invalid("nom de fichier non Unicode".into()))?.to_owned();
         let fail = |e: io::Error| {
             self.log("quarantine_failed", &format!("Mise en quarantaine impossible ({threat}) : {e}"), Some(&shown));
             EngineError::Failed(format!("mise en quarantaine impossible : {e}"))
         };
-        vault::reject_reparse_points(path).map_err(fail)?;
-        let metadata = fs::metadata(path).map_err(fail)?;
-        if !metadata.is_file() {
-            return Err(fail(io::Error::other("fichier ordinaire requis")));
+        let (parent, name) = Directory::parent(&path, false).map_err(fail)?;
+        let mut file = parent.read(&name, true).map_err(fail)?;
+        if expected_hash.is_some() {
+            let resolved = quarantine_fs::resolved_path(&file).map_err(fail)?;
+            if is_windows_file(&resolved) || is_installed_program(&resolved) {
+                return Err(fail(io::Error::other("fichier protégé : non isolé automatiquement")));
+            }
         }
-        let size = metadata.len();
+        let size = file.metadata().map_err(fail)?.len();
         if size > MAX_FILE_SIZE {
             return Err(fail(io::Error::other("fichier trop volumineux")));
         }
-        let file = fs::File::open(path).map_err(fail)?;
         let mut data = Vec::new();
-        io::Read::read_to_end(&mut io::Read::take(file, MAX_FILE_SIZE + 1), &mut data).map_err(fail)?;
+        (&mut file).take(MAX_FILE_SIZE + 1).read_to_end(&mut data).map_err(fail)?;
         if data.len() as u64 > MAX_FILE_SIZE {
             return Err(fail(io::Error::other("fichier trop volumineux")));
         }
-        let id = self.vault.store(&data).map_err(fail)?;
+        let sha256 = sigdb::to_hex(&sigdb::sha256(&data));
+        if expected_hash.is_some_and(|expected| sha256 != expected) {
+            return Err(fail(io::Error::other("fichier modifié depuis la détection")));
+        }
+        let id = vault::random_id().map_err(fail)?;
+        self.store.schedule_quarantine_cleanup(&id)?;
+        if let Err(error) = self.vault.store(&id, &data) {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                self.store.clear_quarantine_cleanup(&id)?;
+            } else {
+                self.cleanup_quarantine(&id);
+            }
+            return Err(fail(error));
+        }
         let item = QuarantineItem {
             id,
             original_path: shown.clone(),
-            sha256: sigdb::to_hex(&sigdb::sha256(&data)),
+            sha256,
             threat: threat.to_string(),
             size: data.len() as u64,
             quarantined_at: now(),
         };
         // Make the encrypted copy discoverable before removing the source.
         if let Err(e) = self.store.add_quarantine(&item) {
-            let _ = self.vault.remove(&item.id);
+            self.cleanup_quarantine(&item.id);
             return Err(e.into());
         }
-        if let Err(e) = fs::remove_file(path) {
+        if let Err(e) = quarantine_fs::remove(&file) {
             // Preserve a tracked copy if the metadata rollback fails.
-            if self.store.remove_quarantine(&item.id).is_ok() {
-                let _ = self.vault.remove(&item.id);
+            if self.store.finish_quarantine(&item, false).is_ok() {
+                self.cleanup_quarantine(&item.id);
             }
             return Err(fail(e));
         }
+        drop(file);
         self.log("quarantined", &format!("Mis en quarantaine : {threat}"), Some(&shown));
         Ok(item)
     }
@@ -623,35 +648,52 @@ impl Engine {
             .ok_or_else(|| EngineError::NotFound(format!("élément de quarantaine inconnu : {id}")))
     }
 
+    fn cleanup_quarantine(&self, id: &str) {
+        let result = (|| -> Result<()> {
+            if self.store.can_cleanup_quarantine(id)? {
+                self.vault.remove(id)?;
+                self.store.clear_quarantine_cleanup(id)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.log("quarantine_cleanup_pending", &format!("Nettoyage du coffre en attente ({id}) : {error}"), None);
+        }
+    }
+
     /// Puts the file back where it was and trusts its hash from now on.
     pub fn restore(&self, id: &str) -> Result<QuarantineItem> {
         let _update = lock(&self.quarantine_update);
         let item = self.item(id)?;
         let dest = Path::new(&item.original_path);
-        vault::reject_reparse_points(dest)?;
-        if dest.exists() {
-            return Err(EngineError::Invalid(format!("un fichier existe déjà à {}", item.original_path)));
-        }
         let data = self.vault.load(id)?;
         if data.len() as u64 != item.size || sigdb::to_hex(&sigdb::sha256(&data)) != item.sha256 {
             return Err(EngineError::Invalid("intégrité de la quarantaine invalide".into()));
         }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        vault::reject_reparse_points(dest)?;
-        let mut file = fs::File::create_new(dest)?;
-        let written = io::Write::write_all(&mut file, &data)
-            .and_then(|()| file.sync_all());
-        drop(file);
-        if let Err(error) = written {
-            // Keep the encrypted original and remove the incomplete restoration.
-            let _ = fs::remove_file(dest);
+        let (parent, name) = Directory::parent(dest, true)?;
+        let temp = format!(".aegide-restore-{}.tmp", vault::random_id()?);
+        let mut file = parent.create(OsStr::new(&temp), true)?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        if let Err(error) = quarantine_fs::publish(&file, &name) {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                return Err(EngineError::Invalid(format!("un fichier existe déjà à {}", item.original_path)));
+            }
             return Err(error.into());
         }
-        self.store.allow(&item.sha256, &item.original_path, &item.threat)?;
-        self.store.remove_quarantine(id)?;
-        self.vault.remove(id)?;
+        // A crash before this commit can leave a complete file at the destination
+        // and a recoverable vault entry. Replay never deletes or trusts user paths.
+        let commit = file.sync_all().map_err(EngineError::from)
+            .and_then(|()| self.store.finish_quarantine(&item, true).map_err(EngineError::from));
+        if let Err(error) = commit {
+            // A failed commit leaves the encrypted copy and index intact.
+            if let Err(rollback) = quarantine_fs::remove(&file) {
+                self.log("restore_rollback_failed", &rollback.to_string(), Some(&item.original_path));
+            }
+            return Err(error);
+        }
+        drop(file);
+        self.cleanup_quarantine(id);
         self.log("restored", &format!("Restauré et ajouté à la liste de confiance : {}", item.threat), Some(&item.original_path));
         Ok(item)
     }
@@ -660,9 +702,9 @@ impl Engine {
     pub fn delete_quarantined(&self, id: &str) -> Result<QuarantineItem> {
         let _update = lock(&self.quarantine_update);
         let item = self.item(id)?;
-        self.vault.remove(id)?;
-        self.store.remove_quarantine(id)?;
-        self.log("deleted", &format!("Supprimé définitivement : {}", item.threat), Some(&item.original_path));
+        self.store.finish_quarantine(&item, false)?;
+        self.cleanup_quarantine(id);
+        self.log("deleted", &format!("Élément retiré de la quarantaine : {}", item.threat), Some(&item.original_path));
         Ok(item)
     }
 
@@ -826,7 +868,14 @@ mod tests {
 
         assert!(matches!(engine.restore("..\\x"), Err(EngineError::NotFound(_))));
 
+        // Simulate a cache write from an earlier scan of the same path. Verify
+        // invalidation directly so this regression does not rely on NTFS timing.
+        let cached_path = bad.to_string_lossy().into_owned();
+        let key = (TEST_FILE.len() as i64, 101, 102);
+        engine.store.cache_hashes(&[(cached_path.clone(), key.0, key.1, key.2, [0; 32], 0)]).unwrap();
+        assert!(engine.store.cached_hash(&cached_path, key.0, key.1, key.2).is_some());
         engine.restore(&items[0].id).unwrap();
+        assert!(engine.store.cached_hash(&cached_path, key.0, key.1, key.2).is_none());
         assert_eq!(fs::read(&bad).unwrap(), TEST_FILE);
         assert!(engine.list_quarantine().unwrap().is_empty());
         let allowed = engine.list_allowlist().unwrap();
@@ -915,10 +964,114 @@ mod tests {
         assert!(engine.quarantine_file(&original, "Test").is_err());
         assert_eq!(fs::read(&original).unwrap(), b"harmless fixture");
         assert!(engine.list_quarantine().unwrap().is_empty());
-        assert_eq!(fs::read_dir(data.join("quarantine")).unwrap().count(), 0);
+        assert!(fs::read_dir(data.join("quarantine")).unwrap().all(|entry| entry.unwrap().file_name() == ".lock"));
         drop(db);
         drop(engine);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quarantine_replays_interrupted_blob_cleanup() {
+        let root = temp_dir("quarantine-replay");
+        let data = root.join("data");
+        let engine = Engine::open(&data, false).unwrap();
+        let original = root.join("original.txt");
+        fs::write(&original, b"preserve source").unwrap();
+
+        let incomplete = vault::random_id().unwrap();
+        engine.store.schedule_quarantine_cleanup(&incomplete).unwrap();
+        let blob = |id: &str| data.join("quarantine").join(format!("{id}.bin"));
+        fs::write(blob(&incomplete), b"partial ciphertext").unwrap();
+
+        let quarantined = |name: &str| {
+            let path = root.join(name);
+            fs::write(&path, name.as_bytes()).unwrap();
+            engine.quarantine_file(&path, "Test").unwrap()
+        };
+        let deleted = quarantined("deleted.txt");
+        let retained = quarantined("retained.txt");
+        engine.store.finish_quarantine(&deleted, false).unwrap();
+        assert!(blob(&deleted.id).exists());
+        drop(engine);
+
+        let engine = Engine::open(&data, false).unwrap();
+        assert!(engine.store.pending_quarantine_cleanup().unwrap().is_empty());
+        assert!(!blob(&incomplete).exists());
+        assert!(!blob(&deleted.id).exists());
+        assert_eq!(fs::read(original).unwrap(), b"preserve source");
+        assert_eq!(engine.list_quarantine().unwrap()[0].id, retained.id);
+        assert_eq!(engine.vault.load(&retained.id).unwrap(), b"retained.txt");
+        drop(engine);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_keeps_existing_destination_and_rolls_back_if_index_commit_fails() {
+        let root = temp_dir("quarantine-restore");
+        let data = root.join("data");
+        let engine = Engine::open(&data, false).unwrap();
+        let source = root.join("source.txt");
+        fs::write(&source, b"quarantined").unwrap();
+        let item = engine.quarantine_file(&source, "Test").unwrap();
+        fs::write(&source, b"new contents").unwrap();
+        assert!(engine.restore(&item.id).is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"new contents");
+        fs::remove_file(&source).unwrap();
+
+        let db = rusqlite::Connection::open(data.join("aegide.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_restore BEFORE DELETE ON quarantine
+             BEGIN SELECT RAISE(FAIL, 'test restore failure'); END;",
+        ).unwrap();
+        assert!(engine.restore(&item.id).is_err());
+        assert!(!source.exists());
+        assert!(!engine.store.is_allowed(&item.sha256));
+        assert_eq!(engine.vault.load(&item.id).unwrap(), b"quarantined");
+        assert!(engine.store.pending_quarantine_cleanup().unwrap().is_empty());
+        db.execute_batch("DROP TRIGGER reject_restore").unwrap();
+        engine.restore(&item.id).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"quarantined");
+        assert!(fs::read_dir(&root).unwrap().all(|entry| {
+            !entry.unwrap().file_name().to_string_lossy().starts_with(".aegide-restore-")
+        }));
+        drop(db);
+        drop(engine);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn quarantine_pins_the_open_source_and_its_parent() {
+        let root = temp_dir("quarantine-path");
+        let directory = root.join("input");
+        fs::create_dir(&directory).unwrap();
+        let source = directory.join("source.txt");
+        fs::write(&source, b"original").unwrap();
+        let alias = directory.join("hardlink.txt");
+        let (parent, name) = Directory::parent(&source, false).unwrap();
+        let file = parent.read(&name, true).unwrap();
+        assert!(fs::rename(&source, &alias).is_err());
+        assert!(fs::rename(&directory, root.join("moved")).is_err());
+        assert!(fs::write(&source, b"changed").is_err());
+        quarantine_fs::remove(&file).unwrap();
+        drop(file);
+        assert!(!source.exists());
+        drop(parent);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn quarantine_refuses_a_file_replaced_after_detection() {
+        let root = temp_dir("quarantine-replaced");
+        let engine = Engine::open(&root.join("data"), false).unwrap();
+        let path = root.join("sample.txt");
+        fs::write(&path, b"replacement").unwrap();
+        let detected = sigdb::to_hex(&sigdb::sha256(b"previous contents"));
+        let result = engine.neutralize(&path, "Test", &detected, "scan");
+        assert!(result.error.as_deref().is_some_and(|error| error.contains("modifié depuis la détection")));
+        assert_eq!(fs::read(path).unwrap(), b"replacement");
+        assert!(engine.list_quarantine().unwrap().is_empty());
+        drop(engine);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
