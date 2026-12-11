@@ -310,7 +310,7 @@ fn complete(core: &Core, index: usize, source: Source, revision: u64, result: Re
             }
             Download::Indicators(entries) => {
                 let added = core.engine.merge_net_iocs(&entries).map_err(|_| FeedError::Storage)?;
-                (entries.len(), added, core.engine.net_indicators().len())
+                (entries.len(), added, core.engine.net_indicators().len() as u64)
             }
         };
         let time = now().to_string();
