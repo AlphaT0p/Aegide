@@ -10,13 +10,13 @@ use serde::Serialize;
 use serde_json::Value;
 use std::ffi::c_void;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -28,12 +28,14 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PIPE_NOWAIT, SetNamedPipeHandleState,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 /// Maximum number of pipe instances, including the listener.
 const MAX_PIPE_INSTANCES: u32 = 32;
+const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// SYSTEM, Administrators and the pipe's owner: full control.
 /// Interactive users: connect + read + write data only (no new pipe instances).
@@ -121,22 +123,60 @@ fn complete_request(line: &str) -> bool {
     line.ends_with('\n') && line.len() as u64 <= MAX_REQUEST
 }
 
+/// Bound both transport phases, including peers that never send or consume data.
 fn handle_client(pipe: File, core: &Arc<Core>) {
-    // The IPC client opens a fresh connection for each call.
-    let mut reader = BufReader::new(&pipe);
-    let mut line = String::new();
-    match (&mut reader).take(MAX_REQUEST).read_line(&mut line) {
-        Ok(0) | Err(_) => return,
-        Ok(_) => {}
+    // Keep the listener blocking, but switch each connected instance to nonblocking I/O.
+    let mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+    if unsafe { SetNamedPipeHandleState(pipe.as_raw_handle(), &mode, std::ptr::null(), std::ptr::null()) } == 0 {
+        return;
     }
-    let resp = if complete_request(&line) {
-        dispatch(&line, &pipe, core)
-    } else {
-        error_response(0, ErrorCode::BadRequest, "requête incomplète ou trop longue".into())
+    let mut stream = &pipe;
+    let mut frame = Vec::new();
+    let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    while Instant::now() < deadline {
+        let remaining = MAX_REQUEST as usize - frame.len();
+        if remaining == 0 {
+            break;
+        }
+        let count = remaining.min(buf.len());
+        match stream.read(&mut buf[..count]) {
+            Ok(0) => return,
+            Ok(n) => {
+                let chunk = &buf[..n];
+                if let Some(end) = chunk.iter().position(|&b| b == b'\n') {
+                    frame.extend_from_slice(&chunk[..=end]);
+                    break;
+                }
+                frame.extend_from_slice(chunk);
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            Err(_) => return,
+        }
+    }
+    if Instant::now() >= deadline {
+        return;
+    }
+    let resp = match std::str::from_utf8(&frame) {
+        Ok(line) if complete_request(line) => dispatch(line, &pipe, core),
+        _ => error_response(0, ErrorCode::BadRequest, "requête incomplète ou trop longue".into()),
     };
     let mut out = serde_json::to_string(&resp).expect("response serializes");
     out.push('\n');
-    let _ = (&pipe).write_all(out.as_bytes());
+    let mut pending = out.as_bytes();
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    while !pending.is_empty() && Instant::now() < deadline {
+        match stream.write(pending) {
+            Ok(0) => std::thread::sleep(POLL_INTERVAL),
+            Ok(n) => pending = &pending[n..],
+            Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            Err(_) => return,
+        }
+    }
 }
 
 fn dispatch(line: &str, pipe: &File, core: &Arc<Core>) -> Response {
