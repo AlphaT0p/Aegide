@@ -53,6 +53,10 @@ impl Source {
         self != Self::Feodo
     }
 
+    fn request_key<'a>(self, configured: Option<&'a str>) -> Option<&'a str> {
+        configured.filter(|_| self.requires_key())
+    }
+
     fn interval(self) -> i64 {
         if self == Self::MalwareBazaar { 4 * 3600 } else { 2 * 3600 }
     }
@@ -277,6 +281,7 @@ enum Download {
 }
 
 fn download(source: Source, key: Option<&str>) -> Result<Download, FeedError> {
+    let key = source.request_key(key);
     let url = source.url(key)?;
     let body = fetch(&url, key, source.timeout())?;
     if source == Source::MalwareBazaar {
@@ -487,5 +492,14 @@ mod tests {
         assert!(!valid_key(""));
         assert!(!valid_key("abc/../x"));
         assert!(!valid_key("a b"));
+    }
+
+    #[test]
+    fn public_feodo_requests_do_not_receive_authentication() {
+        let configured = Some("SyntheticKey123");
+        assert_eq!(Source::Feodo.request_key(configured), None);
+        for source in [Source::MalwareBazaar, Source::ThreatFox, Source::Urlhaus] {
+            assert_eq!(source.request_key(configured), configured);
+        }
     }
 }

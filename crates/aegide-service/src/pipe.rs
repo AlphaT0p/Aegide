@@ -4,7 +4,7 @@ use crate::{Core, apply_game_mode, feed, full_status, wide};
 use aegide_engine::EngineError;
 use aegide_ipc::{
     CLIENT_ACCESS, Call, ErrorCode, MAX_REQUEST, NetRule, NetRuleKind, Outcome, Request, Response, RpcError,
-    State, Target,
+    ScanKind, ScanStatus, State, Target,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -180,26 +180,45 @@ fn handle_client(pipe: File, core: &Arc<Core>) {
 }
 
 fn dispatch(line: &str, pipe: &File, core: &Arc<Core>) -> Response {
-    let req: Request = match serde_json::from_str(line) {
+    let req = match parse_request(line) {
         Ok(r) => r,
-        Err(e) => return error_response(0, ErrorCode::BadRequest, format!("requête invalide : {e}")),
+        Err(response) => return response,
     };
     if matches!(req.call, Call::ReportFullscreen { .. }) && !client_is_ui(pipe.as_raw_handle()) {
         return error_response(req.id, ErrorCode::BadRequest, "appelant non autorisé".into());
     }
-    if req.call.requires_admin() && !client_is_admin(pipe.as_raw_handle()) {
-        let msg = "Cette action (baisser la protection, Mode Jeu, gérer la quarantaine, un processus gelé ou un blocage réseau) \
-                   nécessite les droits administrateur.";
+    let requires_admin = req.call.requires_admin();
+    let returns_scan = matches!(req.call, Call::StartScan(_) | Call::CancelScan | Call::GetScanStatus);
+    let admin = (requires_admin || returns_scan) && client_is_admin(pipe.as_raw_handle());
+    if requires_admin && !admin {
+        let msg = "Cette action nécessite les droits administrateur.";
         return error_response(req.id, ErrorCode::AdminRequired, msg.into());
     }
-    let outcome = match handle(req.call, core) {
+    let outcome = match handle(req.call, core, admin) {
         Ok(v) => Outcome::Result(v),
         Err(e) => Outcome::Error(e),
     };
     Response { id: req.id, outcome }
 }
 
-fn handle(call: Call, core: &Arc<Core>) -> Result<Value, RpcError> {
+fn parse_request(line: &str) -> Result<Request, Response> {
+    // Deserialization diagnostics can include untrusted field values.
+    serde_json::from_str(line).map_err(|_| error_response(0, ErrorCode::BadRequest, "Requête invalide.".into()))
+}
+
+fn visible_scan_status(mut status: ScanStatus, admin: bool) -> ScanStatus {
+    if !admin {
+        if matches!(status.kind, Some(ScanKind::Custom { .. })) {
+            status.kind = None;
+        }
+        status.current_file = None;
+        status.threats.clear();
+        status.error = None;
+    }
+    status
+}
+
+fn handle(call: Call, core: &Arc<Core>, admin: bool) -> Result<Value, RpcError> {
     let Core { ctrl, engine, game, .. } = &**core;
     match call {
         Call::GetStatus => json(full_status(core)),
@@ -249,13 +268,13 @@ fn handle(call: Call, core: &Arc<Core>) -> Result<Value, RpcError> {
                 });
             }
             engine.start_scan(kind).map_err(engine_error)?;
-            json(engine.scan_status())
+            json(visible_scan_status(engine.scan_status(), admin))
         }
         Call::CancelScan => {
             engine.cancel_scan();
-            json(engine.scan_status())
+            json(visible_scan_status(engine.scan_status(), admin))
         }
-        Call::GetScanStatus => json(engine.scan_status()),
+        Call::GetScanStatus => json(visible_scan_status(engine.scan_status(), admin)),
         Call::ListQuarantine => json(engine.list_quarantine().map_err(engine_error)?),
         Call::RestoreQuarantine { id } => json(engine.restore(&id).map_err(engine_error)?),
         Call::DeleteQuarantine { id } => json(engine.delete_quarantined(&id).map_err(engine_error)?),
@@ -382,7 +401,8 @@ fn client_is_admin(pipe: HANDLE) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{complete_request, is_ui_path, MAX_REQUEST};
+    use super::{complete_request, is_ui_path, parse_request, visible_scan_status, MAX_REQUEST};
+    use aegide_ipc::{ScanKind, ScanStatus, Threat};
     use std::path::Path;
 
     #[test]
@@ -395,6 +415,36 @@ mod tests {
         assert!(complete_request(&frame));
         frame.insert(0, 'x');
         assert!(!complete_request(&frame));
+    }
+
+    #[test]
+    fn invalid_requests_do_not_echo_secret_values() {
+        let result = parse_request(r#"{"id":1,"method":"PRIVATE_TEST_VALUE"}"#);
+        let reply = serde_json::to_string(&result.unwrap_err()).unwrap();
+        assert!(reply.contains("bad_request"));
+        assert!(!reply.contains("PRIVATE_TEST_VALUE"));
+    }
+
+    #[test]
+    fn standard_clients_only_receive_scan_progress() {
+        let status = ScanStatus {
+            running: true,
+            kind: Some(ScanKind::Custom { path: "private root".into() }),
+            current_file: Some("private file".into()),
+            progress: 0.5,
+            threats: vec![Threat {
+                path: "private threat".into(), name: "test".into(), sha256: "hash".into(),
+                quarantine_id: None, error: None,
+            }],
+            error: Some("private error".into()),
+            ..ScanStatus::default()
+        };
+        assert_eq!(visible_scan_status(status.clone(), true), status);
+        let filtered = visible_scan_status(status, false);
+        assert!(filtered.running);
+        assert_eq!(filtered.progress, 0.5);
+        assert!(filtered.kind.is_none() && filtered.current_file.is_none());
+        assert!(filtered.threats.is_empty() && filtered.error.is_none());
     }
 
     #[test]

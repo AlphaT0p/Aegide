@@ -160,11 +160,20 @@ pub enum Call {
 }
 
 impl Call {
-    /// Calls that lower protection (Game Mode included) or touch quarantined files need an elevated admin.
+    /// Sensitive machine-wide records and operations require an elevated administrator.
     pub fn requires_admin(&self) -> bool {
         match self {
             Call::SetState(t) => t.lowers_protection(),
-            Call::RestoreQuarantine { .. }
+            Call::StartScan(ScanKind::Custom { .. })
+            | Call::GetLogs { .. }
+            | Call::ExportLogs { .. }
+            | Call::ListQuarantine
+            | Call::ListAllowlist
+            | Call::ListBehaviorAlerts { .. }
+            | Call::ListFrozen
+            | Call::ListConnections
+            | Call::ListNetRules
+            | Call::RestoreQuarantine { .. }
             | Call::DeleteQuarantine { .. }
             | Call::SetFeedKey { .. }
             | Call::RemoveAllowlist { .. }
@@ -596,19 +605,21 @@ mod tests {
         assert!(Call::RestoreQuarantine { id: "a".into() }.requires_admin());
         assert!(Call::DeleteQuarantine { id: "a".into() }.requires_admin());
         assert!(!Call::StartScan(ScanKind::Full).requires_admin());
-        assert!(!Call::ListQuarantine.requires_admin());
-        assert!(!Call::ExportLogs { format: ExportFormat::Json }.requires_admin());
+        assert!(Call::StartScan(ScanKind::Custom { path: "x".into() }).requires_admin());
+        assert!(Call::GetLogs { limit: 1, after_id: None }.requires_admin());
+        assert!(Call::ListQuarantine.requires_admin());
+        assert!(Call::ExportLogs { format: ExportFormat::Json }.requires_admin());
         assert!(Call::SetFeedKey { key: "k".into() }.requires_admin());
         assert!(Call::RemoveAllowlist { sha256: "ab".into() }.requires_admin());
-        assert!(!Call::ListAllowlist.requires_admin());
-        assert!(!Call::ListBehaviorAlerts { limit: 10 }.requires_admin());
-        assert!(!Call::ListFrozen.requires_admin());
+        assert!(Call::ListAllowlist.requires_admin());
+        assert!(Call::ListBehaviorAlerts { limit: 10 }.requires_admin());
+        assert!(Call::ListFrozen.requires_admin());
         assert!(Call::ResumeProcess { pid: 1 }.requires_admin());
         assert!(Call::KillQuarantine { pid: 1 }.requires_admin());
         assert!(Call::NetBlock { target: "x".into() }.requires_admin());
         assert!(Call::NetUnblock { id: 1 }.requires_admin());
-        assert!(!Call::ListConnections.requires_admin());
-        assert!(!Call::ListNetRules.requires_admin());
+        assert!(Call::ListConnections.requires_admin());
+        assert!(Call::ListNetRules.requires_admin());
         // Game Mode skips scans and notifications: a lowering of protection.
         assert!(Call::SetGameMode { mode: GameModeSetting::Off }.requires_admin());
         assert!(!Call::ReportFullscreen { active: true }.requires_admin());

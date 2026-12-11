@@ -104,6 +104,7 @@ pub struct Engine {
     /// Swapped whole on update: readers keep the old mapping until they drop it.
     sigs: RwLock<Arc<SigDb>>,
     sig_update: Mutex<()>,
+    quarantine_update: Mutex<()>,
     store: Store,
     vault: Vault,
     run: Mutex<ScanRun>,
@@ -152,6 +153,7 @@ impl Engine {
             data_dir: data_dir.to_path_buf(),
             sigs: RwLock::new(Arc::new(SigDb::open(&sig_path)?)),
             sig_update: Mutex::new(()),
+            quarantine_update: Mutex::new(()),
             store,
             vault: Vault::open(qdir, &data_dir.join("quarantine.key"))?,
             run: Mutex::new(ScanRun::default()),
@@ -528,7 +530,7 @@ impl Engine {
         }
         // Unattended detections never remove an installed program: a false positive would
         // break it silently. The alert stays; the user decides.
-        if origin != "scan" && is_installed_program(path) {
+        if is_installed_program(path) {
             let error = "programme installé (Program Files) : non isolé automatiquement, à vérifier".to_string();
             self.log("quarantine_failed", &format!("{name} : {error}"), Some(&shown));
             return Threat { path: shown, name: name.into(), sha256: sha256.into(), quarantine_id: None, error: Some(error) };
@@ -562,6 +564,7 @@ impl Engine {
     /// Encrypts the file into the vault, then deletes the original. If the original
     /// cannot be deleted (locked, running), the vault copy is dropped and an error returned.
     pub fn quarantine_file(&self, path: &Path, threat: &str) -> Result<QuarantineItem> {
+        let _update = lock(&self.quarantine_update);
         let shown = path.to_string_lossy().into_owned();
         let fail = |e: io::Error| {
             self.log("quarantine_failed", &format!("Mise en quarantaine impossible ({threat}) : {e}"), Some(&shown));
@@ -573,10 +576,6 @@ impl Engine {
         }
         let data = fs::read(path).map_err(fail)?;
         let id = self.vault.store(&data).map_err(fail)?;
-        if let Err(e) = fs::remove_file(path) {
-            let _ = self.vault.remove(&id);
-            return Err(fail(e));
-        }
         let item = QuarantineItem {
             id,
             original_path: shown.clone(),
@@ -585,13 +584,25 @@ impl Engine {
             size: data.len() as u64,
             quarantined_at: now(),
         };
-        self.store.add_quarantine(&item)?;
+        // Make the encrypted copy discoverable before removing the source.
+        if let Err(e) = self.store.add_quarantine(&item) {
+            let _ = self.vault.remove(&item.id);
+            return Err(e.into());
+        }
+        if let Err(e) = fs::remove_file(path) {
+            // Preserve a tracked copy if the metadata rollback fails.
+            if self.store.remove_quarantine(&item.id).is_ok() {
+                let _ = self.vault.remove(&item.id);
+            }
+            return Err(fail(e));
+        }
         self.log("quarantined", &format!("Mis en quarantaine : {threat}"), Some(&shown));
         Ok(item)
     }
 
     /// Quarantined files, most recent first.
     pub fn list_quarantine(&self) -> Result<Vec<QuarantineItem>> {
+        let _update = lock(&self.quarantine_update);
         Ok(self.store.quarantine_items()?)
     }
 
@@ -603,6 +614,7 @@ impl Engine {
 
     /// Puts the file back where it was and trusts its hash from now on.
     pub fn restore(&self, id: &str) -> Result<QuarantineItem> {
+        let _update = lock(&self.quarantine_update);
         let item = self.item(id)?;
         let dest = Path::new(&item.original_path);
         if dest.exists() {
@@ -622,6 +634,7 @@ impl Engine {
 
     /// Permanently deletes the encrypted copy.
     pub fn delete_quarantined(&self, id: &str) -> Result<QuarantineItem> {
+        let _update = lock(&self.quarantine_update);
         let item = self.item(id)?;
         self.vault.remove(id)?;
         self.store.remove_quarantine(id)?;
@@ -840,8 +853,31 @@ mod tests {
         assert!(is_installed_program(&app));
         let t = engine.neutralize(&app, "Test", "00", "temps réel");
         assert!(t.quarantine_id.is_none() && t.error.as_deref().is_some_and(|e| e.contains("Program Files")));
+        let t = engine.neutralize(&app, "Test", "00", "scan");
+        assert!(t.quarantine_id.is_none() && t.error.as_deref().is_some_and(|e| e.contains("Program Files")));
         assert!(!is_installed_program(&Path::new(&pf).join("readme.txt")));
         assert!(!is_installed_program(Path::new(r"C:\Users\bob\Downloads\app.exe")));
+        drop(engine);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quarantine_index_failure_preserves_the_original() {
+        let root = temp_dir("quarantine-index");
+        let data = root.join("data");
+        let original = root.join("example.txt");
+        fs::write(&original, b"harmless fixture").unwrap();
+        let engine = Engine::open(&data, false).unwrap();
+        let db = rusqlite::Connection::open(data.join("aegide.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_quarantine BEFORE INSERT ON quarantine
+             BEGIN SELECT RAISE(FAIL, 'test index failure'); END;",
+        ).unwrap();
+        assert!(engine.quarantine_file(&original, "Test").is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"harmless fixture");
+        assert!(engine.list_quarantine().unwrap().is_empty());
+        assert_eq!(fs::read_dir(data.join("quarantine")).unwrap().count(), 0);
+        drop(db);
         drop(engine);
         let _ = fs::remove_dir_all(&root);
     }
