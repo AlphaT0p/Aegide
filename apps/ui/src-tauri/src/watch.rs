@@ -3,7 +3,7 @@
 //! - turns new threat and critical behavior events into Windows notifications, held back
 //!   during game mode.
 
-use aegide_ipc::{Call, LogEntry, Status};
+use aegide_ipc::{Call, Notifications, Status};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -50,58 +50,40 @@ fn toast(title: &str, body: &str) {
 
 fn run() {
     let mut cursor: Option<i64> = None;
-    let mut held: Vec<LogEntry> = Vec::new();
+    let mut held: usize = 0;
     loop {
         std::thread::sleep(TICK);
         if fullscreen::detected() {
             let _ = aegide_ipc::call::<serde_json::Value>(Call::ReportFullscreen { active: true });
         }
         let Ok(status) = aegide_ipc::call::<Status>(Call::GetStatus) else { continue };
-        let Some(after) = cursor else {
-            // Start after the latest event: only what happens from now on is notified.
-            let latest: Result<Vec<LogEntry>, _> = aegide_ipc::call(Call::GetLogs { limit: 1, after_id: None });
-            cursor = latest.ok().map(|v| v.first().map_or(0, |e| e.id));
+        let Ok(batch) = aegide_ipc::call::<Notifications>(Call::GetNotifications { after_id: cursor }) else {
             continue;
         };
-        let Ok(events) = aegide_ipc::call::<Vec<LogEntry>>(Call::GetLogs { limit: 100, after_id: Some(after) }) else {
-            continue;
-        };
-        if let Some(last) = events.last() {
-            cursor = Some(last.id);
-        }
+        cursor = Some(batch.cursor);
         let gaming = status.game_mode.active;
-        for e in events {
+        let details = tr("Consultez Aegide avec les droits administrateur.", "Open Aegide with administrator rights for details.");
+        for e in batch.events {
             match e.kind.as_str() {
                 // Not isolated: the user must act, even in the middle of a game.
-                "quarantine_failed" => toast(tr("Menace NON isolée", "Threat NOT isolated"), &body(&e)),
-                "quarantined" if gaming => held.push(e),
-                "quarantined" => toast(tr("Menace neutralisée", "Threat neutralized"), &body(&e)),
-                "behavior_critical" if gaming => held.push(e),
-                "behavior_critical" => toast(tr("Comportement dangereux détecté", "Dangerous behavior detected"), &body(&e)),
-                "process_frozen_pending" if gaming => held.push(e),
-                "process_frozen_pending" => toast(
-                    tr("Processus gelé : votre décision", "Process frozen: your decision"),
-                    &format!("{}\n{}", e.message, tr("Aegide > Comportement : Reprendre ou Terminer.", "Aegide > Behavior: Resume or Kill.")),
-                ),
+                "quarantine_failed" => toast(tr("Menace NON isolée", "Threat NOT isolated"), details),
+                "quarantined" | "behavior_critical" | "process_frozen_pending" if gaming => held = held.saturating_add(1),
+                "quarantined" => toast(tr("Menace neutralisée", "Threat neutralized"), details),
+                "behavior_critical" => toast(tr("Comportement dangereux détecté", "Dangerous behavior detected"), details),
+                "process_frozen_pending" => toast(tr("Processus gelé : votre décision", "Process frozen: your decision"), details),
                 _ => {}
             }
         }
-        if !gaming && !held.is_empty() {
-            let n = held.len();
-            let text = match n {
-                1 => body(&held[0]),
-                _ if FRENCH.load(Ordering::Relaxed) => format!("{n} alertes (menaces ou comportements) pendant la partie."),
-                _ => format!("{n} alerts (threats or behaviors) while you were playing."),
+        if !gaming && held > 0 {
+            let text = if FRENCH.load(Ordering::Relaxed) {
+                format!("Alertes pendant la partie ({held}).")
+            } else {
+                format!("Alerts while you were playing ({held}).")
             };
             toast(tr("Aegide : pendant votre partie", "Aegide: while you were playing"), &text);
-            held.clear();
+            held = 0;
         }
     }
-}
-
-fn body(e: &LogEntry) -> String {
-    let file = e.path.as_deref().and_then(|p| p.rsplit('\\').next()).unwrap_or("");
-    format!("{}\n{file}", e.message)
 }
 
 mod fullscreen {

@@ -131,6 +131,8 @@ pub enum Call {
         #[serde(default)]
         after_id: Option<i64>,
     },
+    /// Session notifications expose event categories only, without private log details.
+    GetNotifications { after_id: Option<i64> },
     ExportLogs { format: ExportFormat },
     SetGameMode { mode: GameModeSetting },
     /// Sent by the UI from the user's session (the service cannot see the desktop).
@@ -430,6 +432,18 @@ pub struct LogEntry {
     pub path: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationEvent {
+    pub id: i64,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notifications {
+    pub cursor: i64,
+    pub events: Vec<NotificationEvent>,
+}
+
 /// Machine-readable error, so clients can react (e.g. elevate on `AdminRequired`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -551,6 +565,8 @@ mod tests {
             json!({"method":"set_state","params":{"state":"paused","minutes":15}}),
         );
         roundtrip(Call::GetStatus, json!({"method":"get_status"}));
+        roundtrip(Call::GetNotifications { after_id: Some(5) },
+            json!({"method":"get_notifications","params":{"after_id":5}}));
         roundtrip(Call::StartScan(ScanKind::Quick), json!({"method":"start_scan","params":{"kind":"quick"}}));
         roundtrip(
             Call::StartScan(ScanKind::Custom { path: r"C:\x".into() }),
@@ -607,6 +623,7 @@ mod tests {
         assert!(!Call::StartScan(ScanKind::Full).requires_admin());
         assert!(Call::StartScan(ScanKind::Custom { path: "x".into() }).requires_admin());
         assert!(Call::GetLogs { limit: 1, after_id: None }.requires_admin());
+        assert!(!Call::GetNotifications { after_id: None }.requires_admin());
         assert!(Call::ListQuarantine.requires_admin());
         assert!(Call::ExportLogs { format: ExportFormat::Json }.requires_admin());
         assert!(Call::SetFeedKey { key: "k".into() }.requires_admin());

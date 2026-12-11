@@ -4,7 +4,7 @@ use crate::{Core, apply_game_mode, feed, full_status, wide};
 use aegide_engine::EngineError;
 use aegide_ipc::{
     CLIENT_ACCESS, Call, ErrorCode, MAX_REQUEST, NetRule, NetRuleKind, Outcome, Request, Response, RpcError,
-    ScanKind, ScanStatus, State, Target,
+    LogEntry, NotificationEvent, Notifications, ScanKind, ScanStatus, State, Target,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -218,6 +218,19 @@ fn visible_scan_status(mut status: ScanStatus, admin: bool) -> ScanStatus {
     status
 }
 
+fn notifications(entries: Vec<LogEntry>, after_id: Option<i64>) -> Notifications {
+    let cursor = entries.last().map_or(after_id.unwrap_or(0), |entry| entry.id);
+    let events = if after_id.is_some() {
+        entries.into_iter().filter_map(|entry| {
+            matches!(entry.kind.as_str(), "quarantined" | "quarantine_failed" | "behavior_critical" | "process_frozen_pending")
+                .then_some(NotificationEvent { id: entry.id, kind: entry.kind })
+        }).collect()
+    } else {
+        Vec::new()
+    };
+    Notifications { cursor, events }
+}
+
 fn handle(call: Call, core: &Arc<Core>, admin: bool) -> Result<Value, RpcError> {
     let Core { ctrl, engine, game, .. } = &**core;
     match call {
@@ -296,6 +309,11 @@ fn handle(call: Call, core: &Arc<Core>, admin: bool) -> Result<Value, RpcError> 
         Call::ListAllowlist => json(engine.list_allowlist().map_err(engine_error)?),
         Call::RemoveAllowlist { sha256 } => json(engine.remove_allowlist(&sha256).map_err(engine_error)?),
         Call::GetLogs { limit, after_id } => json(engine.logs(limit, after_id).map_err(engine_error)?),
+        Call::GetNotifications { after_id } => {
+            let limit = if after_id.is_some() { 100 } else { 1 };
+            let entries = engine.logs(limit, after_id).map_err(engine_error)?;
+            json(notifications(entries, after_id))
+        }
         Call::ExportLogs { format } => json(engine.export_logs(format).map_err(engine_error)?),
     }
 }
@@ -401,8 +419,8 @@ fn client_is_admin(pipe: HANDLE) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{complete_request, is_ui_path, parse_request, visible_scan_status, MAX_REQUEST};
-    use aegide_ipc::{ScanKind, ScanStatus, Threat};
+    use super::{complete_request, is_ui_path, notifications, parse_request, visible_scan_status, MAX_REQUEST};
+    use aegide_ipc::{LogEntry, ScanKind, ScanStatus, Threat};
     use std::path::Path;
 
     #[test]
@@ -423,6 +441,22 @@ mod tests {
         let reply = serde_json::to_string(&result.unwrap_err()).unwrap();
         assert!(reply.contains("bad_request"));
         assert!(!reply.contains("PRIVATE_TEST_VALUE"));
+    }
+
+    #[test]
+    fn notifications_only_expose_alert_categories_and_advance_the_cursor() {
+        let entry = |id, kind: &str| LogEntry {
+            id, kind: kind.into(), ts: 1, message: "private message".into(),
+            path: Some("private path".into()),
+        };
+        let initial = notifications(vec![entry(8, "quarantined")], None);
+        assert_eq!(initial.cursor, 8);
+        assert!(initial.events.is_empty());
+        let next = notifications(vec![entry(9, "quarantined"), entry(10, "scan_started")], Some(8));
+        assert_eq!(next.cursor, 10);
+        assert_eq!(next.events.len(), 1);
+        assert_eq!(next.events[0].kind, "quarantined");
+        assert!(!serde_json::to_string(&next).unwrap().contains("private"));
     }
 
     #[test]
