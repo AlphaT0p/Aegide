@@ -194,8 +194,7 @@ fn handle(call: Call, core: &Arc<Core>) -> Result<Value, RpcError> {
             if !key.is_empty() && !feed::valid_key(key) {
                 return Err(RpcError { code: ErrorCode::InvalidParams, message: "clé abuse.ch invalide".into() });
             }
-            engine.set_setting(feed::KEY_SETTING, (!key.is_empty()).then_some(key)).map_err(engine_error)?;
-            core.feed.set_error(None);
+            feed::set_key(core, (!key.is_empty()).then_some(key)).map_err(engine_error)?;
             engine.log("feed_key_changed", if key.is_empty() { "Clé abuse.ch retirée" } else { "Clé abuse.ch enregistrée" }, None);
             if !key.is_empty() {
                 let _ = feed::trigger(core); // first download right away when possible

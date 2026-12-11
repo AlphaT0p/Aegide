@@ -77,6 +77,7 @@ impl Controller {
             signatures_updating: false,
             feed_configured: false,
             feed_error: None,
+            feed_sources: Vec::new(),
             net_feed_updated_at: None,
             game_mode: Default::default(),
             yara_rules: 0,

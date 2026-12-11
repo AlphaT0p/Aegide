@@ -4,6 +4,14 @@ import { locale, t } from './i18n.svelte'
 // Mirrors crates/aegide-ipc (serde snake_case).
 export type ProtState = 'active' | 'paused' | 'disabled'
 export type GameModeSetting = 'auto' | 'on' | 'off'
+type FeedError = 'auth' | 'dns' | 'timeout' | 'tls' | 'http' | 'too_large' | 'network' | 'format' | 'storage' | 'worker'
+type FeedSourceStatus = {
+  name: string
+  enabled: boolean
+  updating: boolean
+  updated_at: number | null
+  error: FeedError | null
+}
 export type Status = {
   state: ProtState
   pause_remaining_secs: number | null
@@ -14,6 +22,7 @@ export type Status = {
   signatures_updating: boolean
   feed_configured: boolean
   feed_error: string | null
+  feed_sources?: FeedSourceStatus[]
   net_feed_updated_at?: number | null
   game_mode: { active: boolean; setting: GameModeSetting; reason: string | null }
   yara_rules: number

@@ -77,12 +77,14 @@ pub fn apply_game_mode(core: &Core) {
 
 /// Status with engine, feed and game mode fields.
 pub fn full_status(core: &Core) -> Status {
+    let feed = feed::status(core);
     Status {
         signatures: core.engine.signature_count(),
         signatures_updated_at: feed::updated_at(core),
         signatures_updating: core.feed.running(),
-        feed_configured: core.engine.setting(feed::KEY_SETTING).is_some(),
-        feed_error: core.feed.error(),
+        feed_configured: feed.configured,
+        feed_error: feed.error,
+        feed_sources: feed.sources,
         net_feed_updated_at: feed::net_updated_at(core),
         game_mode: core.game.status(),
         yara_rules: core.engine.yara_rule_count(),

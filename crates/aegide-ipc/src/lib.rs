@@ -186,6 +186,32 @@ pub struct Request {
     pub call: Call,
 }
 
+/// A feed failure category safe to expose through IPC and logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedError {
+    Auth,
+    Dns,
+    Timeout,
+    Tls,
+    Http,
+    TooLarge,
+    Network,
+    Format,
+    Storage,
+    Worker,
+}
+
+/// Last result and current activity for one feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedSourceStatus {
+    pub name: String,
+    pub enabled: bool,
+    pub updating: bool,
+    pub updated_at: Option<i64>,
+    pub error: Option<FeedError>,
+}
+
 /// Service status shown on the dashboard.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
@@ -204,6 +230,8 @@ pub struct Status {
     pub feed_configured: bool,
     /// Last feed failure, cleared on success.
     pub feed_error: Option<String>,
+    #[serde(default)]
+    pub feed_sources: Vec<FeedSourceStatus>,
     /// Last successful network indicator download (Unix seconds); without a key, only the
     /// public Feodo Tracker feed.
     #[serde(default)]
