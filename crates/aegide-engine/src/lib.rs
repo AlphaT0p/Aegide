@@ -624,7 +624,15 @@ impl Engine {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::File::create_new(dest).and_then(|mut f| io::Write::write_all(&mut f, &data))?;
+        let mut file = fs::File::create_new(dest)?;
+        let written = io::Write::write_all(&mut file, &data)
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = written {
+            // Keep the encrypted original and remove the incomplete restoration.
+            let _ = fs::remove_file(dest);
+            return Err(error.into());
+        }
         self.store.allow(&item.sha256, &item.original_path, &item.threat)?;
         self.store.remove_quarantine(id)?;
         self.vault.remove(id)?;
