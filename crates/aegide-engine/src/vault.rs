@@ -7,6 +7,7 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use std::fs;
 use std::io::{self, Write};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 const NONCE: usize = 12;
@@ -27,9 +28,27 @@ fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
+/// Reject reparse points in existing path components. The vault directory must
+/// also remain protected by its ACL; this check alone is not race-proof.
+fn reject_reparse_points(path: &Path) -> io::Result<()> {
+    for component in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        match fs::symlink_metadata(component) {
+            Ok(meta) if meta.file_attributes() & 0x400 != 0 => {
+                return Err(invalid("point de réanalyse interdit dans le coffre"));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 impl Vault {
     /// Opens the vault, creating its key on first use (never regenerated if unreadable).
     pub fn open(dir: PathBuf, key_file: &Path) -> io::Result<Self> {
+        reject_reparse_points(&dir)?;
+        reject_reparse_points(key_file)?;
         let key = match fs::read(key_file) {
             Ok(sealed) => {
                 let key = win::dpapi_unprotect(&sealed)?;
@@ -55,7 +74,9 @@ impl Vault {
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(invalid("identifiant de quarantaine invalide"));
         }
-        Ok(self.dir.join(format!("{id}.bin")))
+        let path = self.dir.join(format!("{id}.bin"));
+        reject_reparse_points(&path)?;
+        Ok(path)
     }
 
     /// Encrypts `data` into the vault and returns the new item id.
@@ -96,6 +117,22 @@ impl Vault {
         match fs::remove_file(self.item_path(id)?) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_hex_vault_ids() {
+        let vault = Vault {
+            dir: std::env::temp_dir(),
+            cipher: Aes256Gcm::new_from_slice(&[0u8; 32]).unwrap(),
+        };
+        for id in ["", "..", "../file", "a/b", "a:b", "xyz"] {
+            assert!(vault.item_path(id).is_err());
         }
     }
 }
