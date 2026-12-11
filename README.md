@@ -13,6 +13,25 @@ priority, never interrupts a game, and can always be fully turned off by an admi
 
 > Aegide is young software. It complements, and does not replace, Microsoft Defender.
 
+## Download integrity and Windows trust
+
+Download installers only from [official GitHub releases](https://github.com/AlphaT0p/Aegide/releases).
+Tauri updater signatures authenticate updates; they are not Windows Authenticode signatures.
+Until Authenticode signing is available, SmartScreen may report an unrecognized publisher.
+Do not disable Microsoft Defender or SmartScreen to install Aegide. If a download is blocked,
+check Windows Security > Virus & threat protection > Protection history and report the exact
+detection name, version and SHA-256 to the project.
+
+When a release provides `SHA256SUMS.txt`, compare the installer hash using PowerShell:
+
+```powershell
+Get-FileHash .\Aegide_0.6.0_x64-setup.exe -Algorithm SHA256
+Get-AuthenticodeSignature .\Aegide_0.6.0_x64-setup.exe
+```
+
+A matching hash verifies integrity against the published checksum, not that a file is safe.
+Suspected false positives can be submitted to [Microsoft Security Intelligence](https://www.microsoft.com/en-us/wdsi/filesubmission).
+
 ## Features
 
 - **Real-time protection**: new and modified files in Downloads, Desktop, Temp and startup
