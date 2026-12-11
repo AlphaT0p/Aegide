@@ -62,3 +62,26 @@ jobs:
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true
+
+      - name: Publish installer checksums
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content apps/ui/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $tag = "v$version"
+          $dir = Join-Path $env:RUNNER_TEMP "aegide-release-checksums"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          gh release download $tag --pattern '*-setup.exe' --dir $dir
+          if ($LASTEXITCODE -ne 0) { throw "Release download failed" }
+          $files = @(Get-ChildItem $dir -File -Filter '*-setup.exe' | Sort-Object Name)
+          if ($files.Count -eq 0) { throw "No installer found" }
+          $lines = $files | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $manifest = Join-Path $dir "SHA256SUMS.txt"
+          $lines | Set-Content -Path $manifest -Encoding utf8NoBOM
+          gh release upload $tag $manifest --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Checksum upload failed" }
