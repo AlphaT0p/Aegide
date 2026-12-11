@@ -67,9 +67,15 @@ impl Vault {
             .encrypt(&Nonce::from(nonce), data)
             .map_err(|_| io::Error::other("chiffrement impossible"))?;
         let mut f = fs::File::create_new(self.item_path(&id)?)?;
-        f.write_all(&nonce)?;
-        f.write_all(&sealed)?;
-        f.sync_all()?;
+        let result = f.write_all(&nonce)
+            .and_then(|()| f.write_all(&sealed))
+            .and_then(|()| f.sync_all());
+        drop(f);
+        if let Err(error) = result {
+            // Never leave a partial ciphertext after a reported write failure.
+            let _ = fs::remove_file(self.item_path(&id)?);
+            return Err(error);
+        }
         Ok(id)
     }
 
